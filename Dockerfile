@@ -11,7 +11,7 @@ COPY design ./design
 COPY web ./web
 RUN pnpm build:web
 
-FROM ubuntu:24.04 AS blood-builder
+FROM ubuntu:25.10 AS blood-builder
 ARG TARGETARCH
 ARG BLOOD_VERSION=0.0.30
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -41,7 +41,7 @@ WORKDIR /src/server
 COPY server ./
 RUN blood check && blood test && blood build -o /out/accord-server
 
-FROM ubuntu:24.04 AS runtime
+FROM ubuntu:25.10 AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl && \
     rm -rf /var/lib/apt/lists/* && \
     useradd -r -u 10001 -m accord
