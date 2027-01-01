@@ -1,0 +1,1309 @@
+namespace accord_blood
+
+// ---------- L1/L2/L3 Wiki, Chronicle Episodes, Approval Queue & Revert, AI Bootstrap ----------
+
+priv fn today_ymd_db() -> str needs { sql.Db } {
+    db_str_opt("select to_char(now() at time zone 'Asia/Seoul', 'YYYY-MM-DD') as v", []) catch { _ => .None } ?? "2027-01-01"
+}
+
+priv fn now_hhmm_db() -> str needs { sql.Db } {
+    db_str_opt("select to_char(now() at time zone 'Asia/Seoul', 'HH24:MI') as v", []) catch { _ => .None } ?? "00:00"
+}
+
+priv fn sanitize_slug(s: str) -> str {
+    let out: str = s.trim()
+        .replace("/", "-")
+        .replace("\\", "-")
+        .replace(":", "-")
+        .replace("?", "")
+        .replace("*", "")
+        .replace("\"", "")
+        .replace("<", "")
+        .replace(">", "")
+        .replace("|", "-")
+        .replace(" ", "-")
+    if out.is_empty() { return "item" }
+    out
+}
+
+priv fn make_project_key(name: str, seq: i64) -> str {
+    let letters: str = ""
+    for i in 0u64..name.len() {
+        let b: u8 = name.byte(i)
+        if (b >= 'A' && b <= 'Z') {
+            letters.push(name[i..(i + 1u64)])
+        } else if (b >= 'a' && b <= 'z') {
+            let up: u8 = b - 32u8
+            let bs: Vec<u8> = [up]
+            let ch: str = std.text.from_utf8(bs) catch { _ => "P" }
+            letters.push(ch)
+        }
+        if letters.len() >= 3u64 { break }
+    }
+    if letters.len() < 2u64 {
+        return "PRJ${seq}"
+    }
+    "${letters}${seq}"
+}
+
+priv fn alloc_unique_project_key(ws_id: str, name: str, seq_start: i64) -> Result<(str, i64), http.Response> needs { sql.Db, std.sys.Random } {
+    let seq: i64 = seq_start
+    for _attempt in 0i64..32i64 {
+        let cand: str = make_project_key(name, seq)
+        seq += 1i64
+        let taken: bool = db_bool_one(
+            "select exists(select 1 from projects where workspace_id = $1::uuid and key = $2) as v",
+            [sql.text(ws_id), sql.text(cand)],
+        ) catch { e => return .Err(db_err_resp(e)) }
+        if !taken {
+            return .Ok((cand, seq))
+        }
+    }
+    let suf: str = match random_token_b64(4u64) {
+        .Ok(t) => std.text.ascii_upper_str(t).replace("_", "").replace("-", ""),
+        .Err(r) => return .Err(r),
+    }
+    .Ok(("P${suf}", seq))
+}
+
+@derive(sql.Row)
+pub struct ResolvedProjectRow {
+    pub id: str,
+    pub name: str,
+}
+
+pub fn resolve_project_by_name_or_key(ws_id: str, user_id: str, raw_name: str) -> Result<Option<ResolvedProjectRow>, http.Response> needs { sql.Db } {
+    let q: str = raw_name.trim().clone()
+    if q.is_empty() { return .Ok(.None) }
+    let row_opt: Option<ResolvedProjectRow> = sql.query_opt<ResolvedProjectRow>(
+        "select id::text as id, name from projects
+         where workspace_id = $1::uuid and archived_at is null
+           and can_access_project($1::uuid, id, $2::uuid)
+           and (lower(name) = lower($3) or lower(key) = lower($3))
+         order by position, name limit 1",
+        [sql.text(ws_id), sql.text(user_id), sql.text(q)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    .Ok(row_opt)
+}
+
+// ---------- 1. L1 브리핑 조회 (웹 프롬프트 복사 & MCP accord_briefing 공용) ----------
+
+pub fn build_briefing_json(ws_id: str, user_id: str) -> Result<str, http.Response> needs { sql.Db } {
+    let j: str = db_json_one(
+        "with l1 as (
+            select id, path, title, entity_kind, content, char_length(content) as chars, updated_at
+            from wiki_notes
+            where workspace_id = $1::uuid and archived_at is null and layer = 'l1'
+              and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid))
+         ),
+         core as (select * from l1 where entity_kind = 'core_context' order by updated_at desc limit 1),
+         mem as (select * from l1 where entity_kind = 'memory_briefing' order by updated_at desc limit 1),
+         sch as (select * from l1 where entity_kind = 'schema' order by updated_at desc limit 1),
+         r_list as (
+            select coalesce(jsonb_agg(jsonb_build_object('id', id, 'name', name, 'statement', statement) order by position, name), '[]'::jsonb) as arr
+            from life_roles where workspace_id = $1::uuid and not archived
+         ),
+         g_list as (
+            select coalesce(jsonb_agg(jsonb_build_object('id', id, 'title', title, 'status', status, 'dueOn', due_on) order by position, created_at desc), '[]'::jsonb) as arr
+            from (select id, title, status, due_on, position, created_at from goals where workspace_id = $1::uuid and status = 'active' order by position, created_at desc limit 12) g
+         ),
+         p_list as (
+            select coalesce(jsonb_agg(jsonb_build_object('id', id, 'key', key, 'name', name, 'treeLevel', tree_level, 'status', status, 'parentId', parent_id) order by position, name), '[]'::jsonb) as arr
+            from (select id, key, name, tree_level, status, parent_id, position from projects where workspace_id = $1::uuid and archived_at is null and can_access_project($1::uuid, id, $2::uuid) order by position, name limit 40) p
+         ),
+         t_list as (
+            select coalesce(jsonb_agg(jsonb_build_object('id', id, 'title', title, 'status', status, 'dueOn', due_on, 'plannedOn', planned_on) order by position, updated_at desc), '[]'::jsonb) as arr
+            from (select id, title, status, due_on, planned_on, position, updated_at from tasks where workspace_id = $1::uuid and archived_at is null and status <> 'done' and parent_id is null and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid)) order by due_on asc nulls last, updated_at desc limit 15) t
+         ),
+         pending as (
+            select count(*)::int as c from dream_proposals where workspace_id = $1::uuid and status = 'pending'
+         )
+         select jsonb_build_object(
+            'budgetChars', 12000,
+            'pendingProposals', (select c from pending),
+            'coreContext', (select jsonb_build_object('id', id, 'path', path, 'title', title, 'content', content, 'chars', chars, 'updatedAt', updated_at) from core),
+            'memoryBriefing', (select jsonb_build_object('id', id, 'path', path, 'title', title, 'content', content, 'chars', chars, 'updatedAt', updated_at) from mem),
+            'schema', (select jsonb_build_object('id', id, 'path', path, 'title', title, 'content', content, 'chars', chars, 'updatedAt', updated_at) from sch),
+            'ledger', jsonb_build_object(
+                'roles', (select arr from r_list),
+                'goals', (select arr from g_list),
+                'projects', (select arr from p_list),
+                'openTasks', (select arr from t_list)
+            ),
+            'promptText',
+                '# Accord L1 Session Briefing' || E'\n\n' ||
+                coalesce((select content from core), '') || E'\n\n---\n\n' ||
+                coalesce((select content from mem), '') || E'\n\n---\n\n' ||
+                '## Active Project Ledger' || E'\n' ||
+                coalesce((select string_agg('- [' || coalesce(tree_level, 'project') || '] ' || name || ' (' || status || ')', E'\n') from (select name, tree_level, status from projects where workspace_id = $1::uuid and archived_at is null and can_access_project($1::uuid, id, $2::uuid) order by position, name limit 25) pp), '- (없음)') || E'\n\n' ||
+                '## Open Priority Tasks' || E'\n' ||
+                coalesce((select string_agg('- [ ] ' || title || coalesce(' (마감: ' || due_on::text || ')', ''), E'\n') from (select title, due_on from tasks where workspace_id = $1::uuid and archived_at is null and status <> 'done' and parent_id is null and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid)) order by due_on asc nulls last, updated_at desc limit 10) tt), '- (없음)')
+         )::text as j",
+        [sql.text(ws_id), sql.text(user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    .Ok(j)
+}
+
+pub fn handle_briefing_get(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    match build_briefing_json(ws.id, ws.user_id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+// ---------- 2. L3 원본 기록 에피소드 조회 & Append ----------
+
+@derive(sql.Row)
+priv struct ExistingEpisodeNote {
+    pub id: str,
+    pub content: str,
+}
+
+pub fn append_episode_to_db(
+    ws_id: str,
+    day: str,
+    kind: str,
+    title: str,
+    content: str,
+    project_id: Option<str>,
+    project_name: str,
+    provider: str,
+    by_name: str,
+) -> Result<str, http.Response> needs { sql.Db } {
+    if !is_valid_ymd(day) {
+        return .Err(err_resp(422u16, "invalid_date", "날짜는 YYYY-MM-DD 형식이어야 해요"))
+    }
+    let hhmm: str = now_hhmm_db()
+    let path: str = "30-Chronicle/${day}.md"
+    let entry: str = "\n## ${hhmm} KST · [${kind}] ${title}\n"
+    if !project_name.is_empty() {
+        entry.push("- 프로젝트: [[${project_name}]]\n")
+    }
+    if !provider.is_empty() {
+        entry.push("- 출처: `${provider}` (${by_name})\n")
+    }
+    entry.push("- 내용: ${content}\n")
+
+    let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred) catch { e => return .Err(db_err_resp(e)) }
+    let committed: bool = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(tx_id)).ok() }
+    }
+
+    let note_id: str = ""
+    provide { sql.InTx(tx_id) } {
+        let existing_opt: Option<ExistingEpisodeNote> = sql.query_opt<ExistingEpisodeNote>(
+            "select id::text as id, content from wiki_notes where workspace_id = $1::uuid and path = $2 for update",
+            [sql.text(ws_id), sql.text(path)],
+        ) catch { e => return .Err(db_err_resp(e)) }
+
+        note_id = if existing_opt is .Some(ex) {
+            let next: str = "${ex.content}${entry}"
+            let meta: ParsedMarkdown = parse_markdown_meta(path, next)
+            let ver: i64 = db_i64_one(
+                "update wiki_notes set
+                    content = $3,
+                    archived_at = null,
+                    tags = array(select x from jsonb_array_elements_text($4::jsonb) x),
+                    links = array(select x from jsonb_array_elements_text($5::jsonb) x),
+                    edited_by_kind = 'agent', edited_by_name = $6,
+                    version = version + 1, updated_at = now()
+                 where id = $1::uuid and workspace_id = $2::uuid
+                 returning version::bigint as v",
+                [sql.text(ex.id), sql.text(ws_id), sql.text(next), sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)), sql.text(by_name)],
+            ) catch { e => return .Err(db_err_resp(e)) }
+            let _ = sql.exec(
+                "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+                 values ($1::uuid, $2::uuid, $3::int, $4, $5, 'agent', $6, $7)",
+                [sql.text(ex.id), sql.text(ws_id), sql.int(ver), sql.text(day), sql.text(next), sql.text(by_name), sql.text("L3 기록 추가: [${kind}] ${title}")],
+            ) catch { e => return .Err(db_err_resp(e)) }
+            ex.id
+        } else {
+            let header: str = "---\ntype: daily-log\nlayer: l3\nimmutable: true\ntags: [l3, log, daily]\n---\n\n# ${day} Daily Chronicle\n\n> Append-only immutable L3 raw log.\n${entry}"
+            let meta: ParsedMarkdown = parse_markdown_meta(path, header)
+            let nid_opt: Option<str> = db_str_opt(
+                "insert into wiki_notes
+                    (workspace_id, para_level, layer, entity_kind, immutable, path, title, content, frontmatter, tags, links, edited_by_kind, edited_by_name, version)
+                 values ($1::uuid, 'inbox', 'l3', 'daily', true, $2, $3, $4, '{}'::jsonb,
+                         array(select x from jsonb_array_elements_text($5::jsonb) x),
+                         array(select x from jsonb_array_elements_text($6::jsonb) x),
+                         'agent', $7, 1)
+                 returning id::text as v",
+                [sql.text(ws_id), sql.text(path), sql.text(day), sql.text(header), sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)), sql.text(by_name)],
+            ) catch { e => return .Err(db_err_resp(e)) }
+            let .Some(nid) = nid_opt else { return .Err(err_resp(500u16, "db", "Failed to create L3 chronicle note")) }
+            let _ = sql.exec(
+                "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+                 values ($1::uuid, $2::uuid, 1, $3, $4, 'agent', $5, 'Created daily chronicle')",
+                [sql.text(nid), sql.text(ws_id), sql.text(day), sql.text(header), sql.text(by_name)],
+            ) catch { e => return .Err(db_err_resp(e)) }
+            nid
+        }
+
+        // If a valid CLI provider is supplied, also upsert into agent_sessions for project CLI Activity view
+        if provider == "claude_code" || provider == "codex" || provider == "cursor" || provider == "cli" || provider == "git" {
+            let skey_raw: str = "ep-${day}-${hhmm}-${sanitize_slug(title)}"
+            let skey: str = truncate_utf8(skey_raw, 195u64)
+            let _ = sql.exec(
+                "insert into agent_sessions
+                    (workspace_id, provider, session_key, folder, project_id, project_by, started_at, ended_at,
+                     turns, active_seconds, model, branch, files, commits, prompts, outcome)
+                 values ($1::uuid, $2, $3, $4, $5::uuid, case when $5 is null then 'none' else 'manual' end,
+                         now() - interval '60 seconds', now(), 1, 60, $6, null, '[]'::jsonb, '[]'::jsonb,
+                         jsonb_build_array($7::text), $8)
+                 on conflict (workspace_id, provider, session_key)
+                 do update set project_id = coalesce(excluded.project_id, agent_sessions.project_id), outcome = excluded.outcome, ended_at = now(), updated_at = now()",
+                [sql.text(ws_id), sql.text(provider), sql.text(skey), sql.text(project_name), sql_opt_text(project_id), sql.text(by_name), sql.text(title), sql.text(content)],
+            ) catch { _ => 0i64 }
+        }
+    }
+
+    sql.Db.commit(tx_id) catch { e => return .Err(db_err_resp(e)) }
+    committed = true
+
+    .Ok("{\"noteId\":${std.json.encode(note_id)},\"path\":${std.json.encode(path)},\"day\":${std.json.encode(day)},\"kind\":${std.json.encode(kind)}}")
+}
+
+pub fn handle_episodes_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let day_param: Option<str> = query_param(query, "day")
+    let days_param: Option<str> = query_param(query, "days")
+    let day: str = day_param ?? today_ymd_db()
+    let days_num: i64 = if days_param is .Some(ds) {
+        let parsed_d: i64 = std.num.parse_i64(ds) catch { _ => 30i64 }
+        if parsed_d < 1i64 { 1i64 } else if parsed_d > 365i64 { 365i64 } else { parsed_d }
+    } else { 30i64 }
+    let j: str = db_json_one(
+        "with l3 as (
+            select id, path, title, entity_kind, immutable, content, edited_by_name, version, updated_at
+            from wiki_notes
+            where workspace_id = $1::uuid and archived_at is null and layer = 'l3'
+              and (project_id is null or can_access_project($1::uuid, project_id, $5::uuid))
+              and ($3::text is null or title = $3 or path = '30-Chronicle/' || $3 || '.md')
+              and ($3::text is not null or updated_at >= now() - make_interval(days => $4::int))
+            order by path desc
+            limit 30
+         )
+         select jsonb_build_object(
+            'day', $2::text,
+            'count', (select count(*)::int from l3),
+            'notes', coalesce((select jsonb_agg(jsonb_build_object(
+                'id', id, 'path', path, 'title', title, 'entityKind', entity_kind,
+                'immutable', immutable, 'content', content, 'editedByName', edited_by_name,
+                'version', version, 'updatedAt', updated_at
+            ) order by path desc) from l3), '[]'::jsonb),
+            'suggestedOps', '[]'::jsonb
+         )::text as j",
+        [sql.text(ws.id), sql.text(day), sql_opt_text(day_param), sql.int(days_num), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_episodes_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    let content: str = (j_str(body, "content") ?? "").trim().clone()
+    if title.is_empty() || content.is_empty() {
+        return err_resp(422u16, "invalid", "title과 content를 모두 입력해 주세요")
+    }
+    let kind: str = j_str(body, "kind") ?? "observation"
+    let day: str = j_str(body, "day") ?? today_ymd_db()
+    let pid: Option<str> = j_str(body, "projectId")
+    let pname: str = (j_str(body, "projectName") ?? "").trim().clone()
+    if pid is .Some(p) {
+        if ensure_project_access(ws, p) is .Err(r) { return r }
+        if pname.is_empty() {
+            pname = db_str_opt("select name as v from projects where id = $1::uuid", [sql.text(p)]) catch { e => return db_err_resp(e) } ?? ""
+        }
+    } else if !pname.is_empty() {
+        let resolved: Option<ResolvedProjectRow> = match resolve_project_by_name_or_key(ws.id, ws.user_id, pname) {
+            .Ok(r) => r,
+            .Err(resp) => return resp,
+        }
+        if resolved is .Some(rp) {
+            pid = .Some(rp.id)
+            pname = rp.name
+        }
+    }
+    let provider: str = j_str(body, "provider") ?? (if ws.scoped_token { "cli" } else { "" })
+    let by_name: str = j_str(body, "author") ?? (if ws.scoped_token { "accord-hook" } else { actor_display_name(ws.user_id) })
+    match append_episode_to_db(ws.id, day, kind, title, content, pid, pname, provider, by_name) {
+        .Ok(j) => json_resp(201u16, j),
+        .Err(r) => r,
+    }
+}
+
+// ---------- 3. 위키 리비전 복원 ----------
+
+@derive(sql.Row)
+priv struct WikiRevRow {
+    pub title: str,
+    pub content: str,
+    pub version: i64,
+}
+
+@derive(sql.Row)
+priv struct WikiNoteGuardRow {
+    pub path: str,
+    pub immutable: bool,
+}
+
+pub fn handle_wiki_revision_restore(req: http.Request, slug: str, note_id: str, rev_id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(note_id) || !is_uuid(rev_id) { return err_resp(404u16, "not_found", "not found") }
+    let note_opt: Option<WikiNoteGuardRow> = sql.query_opt<WikiNoteGuardRow>(
+        "select path, immutable from wiki_notes
+         where workspace_id = $1::uuid and id = $2::uuid and archived_at is null
+           and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))",
+        [sql.text(ws.id), sql.text(note_id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(note) = note_opt else { return err_resp(404u16, "not_found", "not found") }
+    if note.immutable {
+        return err_resp(403u16, "immutable_l3", "L3 불변 원본 기록은 이전 버전으로 덮어쓸 수 없어요")
+    }
+    let rev_opt: Option<WikiRevRow> = sql.query_opt<WikiRevRow>(
+        "select title, content, version::bigint as version from wiki_revisions where workspace_id = $1::uuid and note_id = $2::uuid and id = $3::uuid",
+        [sql.text(ws.id), sql.text(note_id), sql.text(rev_id)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(rev) = rev_opt else { return err_resp(404u16, "not_found", "revision not found") }
+    let meta: ParsedMarkdown = parse_markdown_meta(note.path, rev.content)
+    let by_name: str = actor_display_name(ws.user_id)
+    let next_ver_opt: Option<i64> = {
+        let r: Option<I64Row> = sql.query_opt<I64Row>(
+            "update wiki_notes set
+                title = $3, content = $4,
+                tags = array(select x from jsonb_array_elements_text($5::jsonb) x),
+                links = array(select x from jsonb_array_elements_text($6::jsonb) x),
+                edited_by_kind = 'human', edited_by_name = $7,
+                version = version + 1, updated_at = now()
+             where workspace_id = $1::uuid and id = $2::uuid and not immutable
+             returning version::bigint as v",
+            [sql.text(ws.id), sql.text(note_id), sql.text(rev.title), sql.text(rev.content), sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)), sql.text(by_name)],
+        ) catch { e => return db_err_resp(e) }
+        if r is .Some(v) { .Some(v.v) } else { .None }
+    }
+    let .Some(next_ver) = next_ver_opt else {
+        return err_resp(403u16, "immutable_l3", "L3 불변 원본 기록은 이전 버전으로 덮어쓸 수 없어요")
+    }
+    let _ = sql.exec(
+        "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+         values ($1::uuid, $2::uuid, $3::int, $4, $5, 'human', $6, $7)",
+        [sql.text(note_id), sql.text(ws.id), sql.int(next_ver), sql.text(rev.title), sql.text(rev.content), sql.text(by_name), sql.text("v${rev.version} 버전으로 복원")],
+    ) catch { _ => 0i64 }
+    match load_wiki_detail_json(ws, note_id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+// ---------- 4. 승인함 (제안 · 전→후 비교 · 선택 승인 · 원클릭 되돌리기) ----------
+
+priv fn proposal_visibility_where_sql() -> str {
+    "and (dp.source_note_id is null or exists(
+        select 1 from wiki_notes wn where wn.id = dp.source_note_id
+          and (wn.project_id is null or can_access_project($1::uuid, wn.project_id, $2::uuid))
+     ))
+     and not exists (
+        select 1 from jsonb_array_elements(case when jsonb_typeof(dp.ops_json) = 'array' then dp.ops_json else '[]'::jsonb end) op
+        where (op->'payload'->>'projectId' is not null and op->'payload'->>'projectId' ~ '^[0-9a-fA-F-]{36}$' and not can_access_project($1::uuid, (op->'payload'->>'projectId')::uuid, $2::uuid))
+           or (op->'payload'->>'parentId' is not null and op->'payload'->>'parentId' ~ '^[0-9a-fA-F-]{36}$' and not can_access_project($1::uuid, (op->'payload'->>'parentId')::uuid, $2::uuid))
+           or (op->>'kind' = 'upsert_wiki' and exists(
+                select 1 from wiki_notes wn where wn.workspace_id = $1::uuid and wn.path = op->'payload'->>'path'
+                  and wn.project_id is not null and not can_access_project($1::uuid, wn.project_id, $2::uuid)
+              ))
+     )
+     and not exists (
+        select 1 from jsonb_array_elements(case when jsonb_typeof(dp.snapshot_json->'wikiSnapshots') = 'array' then dp.snapshot_json->'wikiSnapshots' else '[]'::jsonb end) ws_snap
+        join wiki_notes wn on wn.workspace_id = $1::uuid and wn.id::text = ws_snap->>'id'
+        where wn.project_id is not null and not can_access_project($1::uuid, wn.project_id, $2::uuid)
+     )"
+}
+
+priv fn load_proposal_json(ws_id: str, user_id: str, id: str) -> Result<str, http.Response> needs { sql.Db } {
+    if !is_uuid(id) { return .Err(err_resp(404u16, "not_found", "not found")) }
+    let vis_sql: str = proposal_visibility_where_sql()
+    let q: str = "select jsonb_build_object(
+            'id', dp.id, 'workspaceId', dp.workspace_id, 'sourceNoteId', dp.source_note_id,
+            'sourceKind', dp.source_kind, 'title', dp.title, 'summary', dp.summary, 'status', dp.status,
+            'ops', dp.ops_json, 'snapshot', dp.snapshot_json, 'createdByName', dp.created_by_name,
+            'createdAt', dp.created_at, 'appliedAt', dp.applied_at, 'revertedAt', dp.reverted_at
+         )::text as j
+         from dream_proposals dp
+         where dp.workspace_id = $1::uuid and dp.id = $3::uuid ${vis_sql}"
+    let j_opt: Option<str> = db_json_opt(
+        q,
+        [sql.text(ws_id), sql.text(user_id), sql.text(id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    let .Some(j) = j_opt else { return .Err(err_resp(404u16, "not_found", "not found")) }
+    .Ok(j)
+}
+
+pub fn handle_dream_proposals_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let vis_sql: str = proposal_visibility_where_sql()
+    let q: str = "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', dp.id, 'workspaceId', dp.workspace_id, 'sourceNoteId', dp.source_note_id,
+            'sourceKind', dp.source_kind, 'title', dp.title, 'summary', dp.summary, 'status', dp.status,
+            'ops', dp.ops_json, 'snapshot', dp.snapshot_json, 'createdByName', dp.created_by_name,
+            'createdAt', dp.created_at, 'appliedAt', dp.applied_at, 'revertedAt', dp.reverted_at
+         ) order by case when dp.status = 'pending' then 0 else 1 end, dp.created_at desc), '[]'::jsonb)::text as j
+         from dream_proposals dp
+         where dp.workspace_id = $1::uuid ${vis_sql}"
+    let j: str = db_json_one(
+        q,
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+@derive(sql.Row)
+priv struct ExistingWikiLookup {
+    pub id: str,
+    pub project_id: Option<str>,
+    pub immutable: bool,
+    pub title: str,
+    pub content: str,
+    pub layer: str,
+    pub entity_kind: str,
+    pub para_level: str,
+    pub is_archived: bool,
+}
+
+priv fn check_project_access_raw(ws_id: str, user_id: str, project_id: str) -> Result<(), http.Response> needs { sql.Db } {
+    if !is_uuid(project_id) {
+        return .Err(err_resp(422u16, "invalid", "Invalid projectId"))
+    }
+    let ok: bool = db_bool_one(
+        "select can_access_project($1::uuid, $2::uuid, $3::uuid) as v",
+        [sql.text(ws_id), sql.text(project_id), sql.text(user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    if !ok {
+        return .Err(err_resp(403u16, "forbidden", "Access denied for restricted project"))
+    }
+    .Ok(())
+}
+
+priv fn validate_and_sanitize_dream_ops(ws_id: str, user_id: str, ops_raw: str) -> Result<str, http.Response> needs { sql.Db } {
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(ops_raw)
+    let .Ok(ops_val) = parsed else {
+        return .Err(err_resp(422u16, "invalid", "ops must be valid JSON array"))
+    }
+    let items: Vec<std.json.Value> = []
+    let is_list: bool = match ops_val {
+        .List { items: raw_items } => {
+            for i in 0u64..raw_items.len() {
+                items.push(raw_items[i].clone())
+            }
+            true
+        }
+        _ => false,
+    }
+    if !is_list {
+        return .Err(err_resp(422u16, "invalid", "ops must be a JSON array"))
+    }
+    if items.is_empty() || items.len() > 100u64 {
+        return .Err(err_resp(422u16, "invalid", "ops must contain 1 to 100 operations"))
+    }
+
+    let seen_ids: Vec<str> = []
+    let out_ops: Vec<str> = []
+    for i in 0u64..items.len() {
+        let op: std.json.Value = items[i].clone()
+        let op_id: str = (j_str(op, "id") ?? "").trim().clone()
+        if op_id.is_empty() || op_id.len() > 80u64 {
+            return .Err(err_resp(422u16, "invalid", "Each op must have a non-empty id"))
+        }
+        if seen_ids.contains(op_id) {
+            return .Err(err_resp(422u16, "invalid", "Duplicate op.id: ${op_id}"))
+        }
+        seen_ids.push(op_id.clone())
+
+        let kind: str = (j_str(op, "kind") ?? "").trim().clone()
+        let payload: std.json.Value = j_get(op, "payload") ?? op
+        let summary: str = j_str(op, "summary") ?? ""
+
+        if kind == "create_role" {
+            let rname: str = (j_str(payload, "name") ?? "").trim().clone()
+            if rname.is_empty() { return .Err(err_resp(422u16, "invalid", "create_role requires payload.name")) }
+            let stmt: str = j_str(payload, "statement") ?? ""
+            let lbl: str = "Create role: ${rname}"
+            let aft: str = if stmt.is_empty() { "Role: ${rname}" } else { "Role: ${rname}\n${stmt}" }
+            out_ops.push("{\"id\":${std.json.encode(op_id)},\"kind\":\"create_role\",\"label\":${std.json.encode(lbl)},\"summary\":${std.json.encode(summary)},\"before\":\"(없음)\",\"after\":${std.json.encode(aft)},\"payload\":${std.json.encode(payload)}}")
+        } else if kind == "create_goal" {
+            let gtitle: str = (j_str(payload, "title") ?? "").trim().clone()
+            if gtitle.is_empty() { return .Err(err_resp(422u16, "invalid", "create_goal requires payload.title")) }
+            let gstmt: str = j_str(payload, "statement") ?? ""
+            let due: str = j_str(payload, "dueOn") ?? ""
+            let lbl: str = "Create goal: ${gtitle}"
+            let aft: str = "Goal: ${gtitle}"
+            if !due.is_empty() { aft.push("\nDue: ${due}") }
+            if !gstmt.is_empty() { aft.push("\n${gstmt}") }
+            out_ops.push("{\"id\":${std.json.encode(op_id)},\"kind\":\"create_goal\",\"label\":${std.json.encode(lbl)},\"summary\":${std.json.encode(summary)},\"before\":\"(없음)\",\"after\":${std.json.encode(aft)},\"payload\":${std.json.encode(payload)}}")
+        } else if kind == "create_project" {
+            let pname: str = (j_str(payload, "name") ?? "").trim().clone()
+            if pname.is_empty() { return .Err(err_resp(422u16, "invalid", "create_project requires payload.name")) }
+            if j_str(payload, "parentId") is .Some(par_id) {
+                if !par_id.trim().is_empty() {
+                    if check_project_access_raw(ws_id, user_id, par_id) is .Err(r) { return .Err(r) }
+                }
+            }
+            let plevel: str = j_str(payload, "treeLevel") ?? "project"
+            let psummary: str = j_str(payload, "summary") ?? ""
+            let lbl: str = "Create project: ${pname}"
+            let aft: str = if psummary.is_empty() { "Project [${plevel}]: ${pname}" } else { "Project [${plevel}]: ${pname}\n${psummary}" }
+            out_ops.push("{\"id\":${std.json.encode(op_id)},\"kind\":\"create_project\",\"label\":${std.json.encode(lbl)},\"summary\":${std.json.encode(summary)},\"before\":\"(없음)\",\"after\":${std.json.encode(aft)},\"payload\":${std.json.encode(payload)}}")
+        } else if kind == "create_task" {
+            let ttitle: str = (j_str(payload, "title") ?? "").trim().clone()
+            if ttitle.is_empty() { return .Err(err_resp(422u16, "invalid", "create_task requires payload.title")) }
+            if j_str(payload, "projectId") is .Some(tpid) {
+                if !tpid.trim().is_empty() {
+                    if check_project_access_raw(ws_id, user_id, tpid) is .Err(r) { return .Err(r) }
+                }
+            }
+            let tdesc: str = j_str(payload, "description") ?? ""
+            let tdue: str = j_str(payload, "dueOn") ?? ""
+            let tplan: str = j_str(payload, "plannedOn") ?? ""
+            let lbl: str = "Create task: ${ttitle}"
+            let aft: str = "Task: ${ttitle}"
+            if !tplan.is_empty() { aft.push("\nPlanned: ${tplan}") }
+            if !tdue.is_empty() { aft.push("\nDue: ${tdue}") }
+            if !tdesc.is_empty() { aft.push("\n${tdesc}") }
+            out_ops.push("{\"id\":${std.json.encode(op_id)},\"kind\":\"create_task\",\"label\":${std.json.encode(lbl)},\"summary\":${std.json.encode(summary)},\"before\":\"(없음)\",\"after\":${std.json.encode(aft)},\"payload\":${std.json.encode(payload)}}")
+        } else if kind == "upsert_wiki" {
+            let raw_p: str = j_str(payload, "path") ?? ""
+            let .Some(norm_p) = normalize_note_path(raw_p) else {
+                return .Err(err_resp(422u16, "invalid", "upsert_wiki requires a valid payload.path"))
+            }
+            if j_str(payload, "projectId") is .Some(wpid) {
+                if !wpid.trim().is_empty() {
+                    if check_project_access_raw(ws_id, user_id, wpid) is .Err(r) { return .Err(r) }
+                }
+            }
+            let ex_opt: Option<ExistingWikiLookup> = sql.query_opt<ExistingWikiLookup>(
+                "select id::text as id, project_id::text as project_id, immutable, title, content, layer, entity_kind, para_level, (archived_at is not null) as is_archived
+                 from wiki_notes where workspace_id = $1::uuid and path = $2",
+                [sql.text(ws_id), sql.text(norm_p)],
+            ) catch { e => return .Err(db_err_resp(e)) }
+
+            let before_txt: str = "(신규 문서)"
+            let eff_layer: str = j_str(payload, "layer") ?? "l2"
+            if ex_opt is .Some(ex) {
+                if ex.project_id is .Some(epid) {
+                    if check_project_access_raw(ws_id, user_id, epid) is .Err(r) { return .Err(r) }
+                }
+                if ex.immutable {
+                    return .Err(err_resp(403u16, "immutable_l3", "Cannot propose overwrite of immutable L3 note: ${norm_p}"))
+                }
+                before_txt = ex.content
+                if !j_has(payload, "layer") {
+                    eff_layer = ex.layer
+                }
+            }
+            let wcontent: str = j_str(payload, "content") ?? ""
+            let lbl: str = "[${eff_layer}] ${norm_p}"
+            out_ops.push("{\"id\":${std.json.encode(op_id)},\"kind\":\"upsert_wiki\",\"label\":${std.json.encode(lbl)},\"summary\":${std.json.encode(summary)},\"before\":${std.json.encode(before_txt)},\"after\":${std.json.encode(wcontent)},\"payload\":${std.json.encode(payload)}}")
+        } else {
+            return .Err(err_resp(422u16, "invalid", "Unknown op kind: ${kind}"))
+        }
+    }
+    .Ok("[${std.text.join(out_ops, ",")}]")
+}
+
+pub fn create_dream_proposal_db(
+    ws_id: str,
+    user_id: str,
+    source_note_id: Option<str>,
+    source_kind: str,
+    title: str,
+    summary: str,
+    by_name: str,
+    ops_json: str,
+) -> Result<str, http.Response> needs { sql.Db } {
+    let clean_ops: str = match validate_and_sanitize_dream_ops(ws_id, user_id, ops_json) {
+        .Ok(s) => s,
+        .Err(r) => return .Err(r),
+    }
+    let pid_opt: Option<str> = db_str_opt(
+        "insert into dream_proposals (workspace_id, source_note_id, source_kind, title, summary, status, created_by_name, ops_json)
+         values ($1::uuid, $2::uuid, $3, $4, $5, 'pending', $6, $7::jsonb)
+         returning id::text as v",
+        [sql.text(ws_id), sql_opt_text(source_note_id), sql.text(source_kind), sql.text(title), sql.text(summary), sql.text(by_name), sql.text(clean_ops)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    let .Some(pid) = pid_opt else { return .Err(err_resp(500u16, "db", "Failed to create proposal")) }
+    load_proposal_json(ws_id, user_id, pid)
+}
+
+pub fn handle_dream_proposals_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    if title.is_empty() { return err_resp(422u16, "invalid", "제안 제목을 써 주세요") }
+    let summary: str = j_str(body, "summary") ?? ""
+    let source_kind: str = j_str(body, "sourceKind") ?? "agent"
+    let source_note: Option<str> = j_str(body, "sourceNoteId")
+    if source_note is .Some(snid) {
+        if !is_uuid(snid) { return err_resp(422u16, "invalid", "Invalid sourceNoteId") }
+        let ok_sn: bool = db_bool_one(
+            "select exists(select 1 from wiki_notes where workspace_id = $1::uuid and id = $2::uuid and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))) as v",
+            [sql.text(ws.id), sql.text(snid), sql.text(ws.user_id)],
+        ) catch { e => return db_err_resp(e) }
+        if !ok_sn { return err_resp(404u16, "not_found", "sourceNoteId not found") }
+    }
+    let by_name: str = j_str(body, "createdByName") ?? (if ws.scoped_token { "AI Agent" } else { actor_display_name(ws.user_id) })
+    let ops_raw: str = j_raw(body, "ops") ?? "[]"
+    match create_dream_proposal_db(ws.id, ws.user_id, source_note, source_kind, title, summary, by_name, ops_raw) {
+        .Ok(j) => json_resp(201u16, j),
+        .Err(r) => r,
+    }
+}
+
+@derive(sql.Row)
+priv struct ProposalLockRow {
+    pub status: str,
+    pub ops_str: str,
+    pub snap_str: str,
+}
+
+pub fn handle_dream_proposal_apply(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db, std.sys.Random } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let selected_ids: Vec<str> = j_str_list(body, "selectedOpIds")
+    let filter_selected: bool = j_has(body, "selectedOpIds")
+    let by_name: str = actor_display_name(ws.user_id)
+
+    let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred) catch { e => return db_err_resp(e) }
+    let committed: bool = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(tx_id)).ok() }
+    }
+
+    provide { sql.InTx(tx_id) } {
+        let lock_opt: Option<ProposalLockRow> = sql.query_opt<ProposalLockRow>(
+            "select status, ops_json::text as ops_str, coalesce(snapshot_json::text, '{}') as snap_str
+             from dream_proposals where workspace_id = $1::uuid and id = $2::uuid for update",
+            [sql.text(ws.id), sql.text(id)],
+        ) catch { e => return db_err_resp(e) }
+        let .Some(prow) = lock_opt else { return err_resp(404u16, "not_found", "not found") }
+        if prow.status != "pending" {
+            return err_resp(409u16, "conflict", "대기 중인 제안만 승인할 수 있어요")
+        }
+
+        let ops_val: std.json.Value = std.json.decode<std.json.Value>(prow.ops_str) catch { _ => return err_resp(500u16, "bad_ops", "ops JSON 오류") }
+        let ops_list: Vec<std.json.Value> = []
+        let ops_is_list: bool = match ops_val {
+            .List { items: raw_items } => {
+                for i in 0u64..raw_items.len() {
+                    ops_list.push(raw_items[i].clone())
+                }
+                true
+            }
+            _ => false,
+        }
+        if !ops_is_list {
+            return err_resp(422u16, "bad_ops", "ops must be an array")
+        }
+        if ops_list.is_empty() || ops_list.len() > 100u64 {
+            return err_resp(422u16, "bad_ops", "Proposal contains no valid operations")
+        }
+
+        let seen_op_ids: Vec<str> = []
+        let applied_op_ids: Vec<str> = []
+        let created_roles: Vec<str> = []
+        let created_goals: Vec<str> = []
+        let created_projects: Vec<str> = []
+        let created_tasks: Vec<str> = []
+        let wiki_snaps: Vec<str> = []
+        let applied_count: i64 = 0i64
+
+        let proj_seq: i64 = db_i64_one("select (count(*) + 1)::bigint as v from projects where workspace_id = $1::uuid", [sql.text(ws.id)]) catch { e => return db_err_resp(e) }
+
+        for op in ops_list {
+            let op_id: str = (j_str(op, "id") ?? "").trim().clone()
+            if op_id.is_empty() || seen_op_ids.contains(op_id) {
+                return err_resp(422u16, "invalid", "Duplicate or empty op.id in proposal")
+            }
+            seen_op_ids.push(op_id.clone())
+            if filter_selected && !selected_ids.contains(op_id) { continue }
+
+            let kind: str = j_str(op, "kind") ?? ""
+            let payload: std.json.Value = j_get(op, "payload") ?? op
+
+            if kind == "create_role" {
+                let rname: str = (j_str(payload, "name") ?? "").trim().clone()
+                if rname.is_empty() { return err_resp(422u16, "invalid", "create_role requires name") }
+                let stmt: str = j_str(payload, "statement") ?? ""
+                let color: str = j_str(payload, "color") ?? "#3b82f6"
+                let rid_opt: Option<str> = db_str_opt(
+                    "insert into life_roles (workspace_id, name, color, statement, position)
+                     values ($1::uuid, $2, $3, $4, coalesce((select max(position) + 1 from life_roles where workspace_id = $1::uuid), 0))
+                     returning id::text as v",
+                    [sql.text(ws.id), sql.text(rname), sql.text(color), sql.text(stmt)],
+                ) catch { e => return db_err_resp(e) }
+                let .Some(rid) = rid_opt else { return err_resp(500u16, "db", "Failed to create role") }
+                created_roles.push(std.json.encode(rid))
+                applied_op_ids.push(std.json.encode(op_id))
+                applied_count += 1i64
+            } else if kind == "create_goal" {
+                let gtitle: str = (j_str(payload, "title") ?? "").trim().clone()
+                if gtitle.is_empty() { return err_resp(422u16, "invalid", "create_goal requires title") }
+                let gstmt: str = j_str(payload, "statement") ?? ""
+                let due_opt: Option<str> = j_str(payload, "dueOn")
+                let gid_opt: Option<str> = db_str_opt(
+                    "insert into goals (workspace_id, title, statement, status, due_on, position)
+                     values ($1::uuid, $2, $3, 'active', nullif($4, '')::date, coalesce((select max(position) + 1 from goals where workspace_id = $1::uuid), 0))
+                     returning id::text as v",
+                    [sql.text(ws.id), sql.text(gtitle), sql.text(gstmt), sql_opt_text(due_opt)],
+                ) catch { e => return db_err_resp(e) }
+                let .Some(gid) = gid_opt else { return err_resp(500u16, "db", "Failed to create goal") }
+                created_goals.push(std.json.encode(gid))
+                applied_op_ids.push(std.json.encode(op_id))
+                applied_count += 1i64
+            } else if kind == "create_project" {
+                let pname: str = (j_str(payload, "name") ?? "").trim().clone()
+                if pname.is_empty() { return err_resp(422u16, "invalid", "create_project requires name") }
+                let parent_opt: Option<str> = j_str(payload, "parentId")
+                if parent_opt is .Some(par_id) {
+                    if !par_id.trim().is_empty() {
+                        if ensure_project_access(ws, par_id) is .Err(r) { return r }
+                    }
+                }
+                let plevel: str = j_str(payload, "treeLevel") ?? "project"
+                let psummary: str = j_str(payload, "summary") ?? ""
+                let (pkey, next_seq): (str, i64) = match alloc_unique_project_key(ws.id, pname, proj_seq) {
+                    .Ok(pair) => pair,
+                    .Err(r) => return r,
+                }
+                proj_seq = next_seq
+                let pid_opt: Option<str> = db_str_opt(
+                    "insert into projects (workspace_id, parent_id, key, name, kind, status, summary, tree_level, position)
+                     values ($1::uuid, $2::uuid, $3, $4, 'project', 'active', $5, $6, coalesce((select max(position) + 1 from projects where workspace_id = $1::uuid), 0))
+                     returning id::text as v",
+                    [sql.text(ws.id), sql_opt_text(parent_opt), sql.text(pkey), sql.text(pname), sql.text(psummary), sql.text(plevel)],
+                ) catch { e => return db_err_resp(e) }
+                let .Some(new_pid) = pid_opt else { return err_resp(500u16, "db", "Failed to create project") }
+                created_projects.push(std.json.encode(new_pid))
+                applied_op_ids.push(std.json.encode(op_id))
+                applied_count += 1i64
+            } else if kind == "create_task" {
+                let ttitle: str = (j_str(payload, "title") ?? "").trim().clone()
+                if ttitle.is_empty() { return err_resp(422u16, "invalid", "create_task requires title") }
+                let tdesc: str = j_str(payload, "description") ?? ""
+                let tdue: Option<str> = j_str(payload, "dueOn")
+                let tplan: Option<str> = if j_str(payload, "plannedOn") is .Some(v) { .Some(v) } else { tdue.clone() }
+                let tpid: Option<str> = j_str(payload, "projectId")
+                if tpid is .Some(p) {
+                    if !p.trim().is_empty() {
+                        if ensure_project_access(ws, p) is .Err(r) { return r }
+                    }
+                }
+                let stage_id: Option<str> = if tpid is .Some(p) {
+                    db_str_opt("select id::text as v from project_stages where workspace_id = $1::uuid and project_id = $2::uuid and not counts_as_done order by position limit 1", [sql.text(ws.id), sql.text(p)]) catch { e => return db_err_resp(e) }
+                } else { .None }
+                let tnum: Option<i64> = if tpid is .Some(p) {
+                    let n: i64 = db_i64_one("update projects set next_number = next_number + 1 where workspace_id = $1::uuid and id = $2::uuid returning (next_number - 1)::bigint as v", [sql.text(ws.id), sql.text(p)]) catch { e => return db_err_resp(e) }
+                    .Some(n)
+                } else { .None }
+                let tid_opt: Option<str> = db_str_opt(
+                    "insert into tasks (workspace_id, project_id, number, title, description, status, planned_on, due_on, stage_id, created_by)
+                     values ($1::uuid, $2::uuid, $3::int, $4, $5, 'open', nullif($6, '')::date, nullif($7, '')::date, $8::uuid, $9::uuid)
+                     returning id::text as v",
+                    [sql.text(ws.id), sql_opt_text(tpid), sql_opt_int(tnum), sql.text(ttitle), sql.text(tdesc), sql_opt_text(tplan), sql_opt_text(tdue), sql_opt_text(stage_id), sql.text(ws.user_id)],
+                ) catch { e => return db_err_resp(e) }
+                let .Some(tid) = tid_opt else { return err_resp(500u16, "db", "Failed to create task") }
+                created_tasks.push(std.json.encode(tid))
+                applied_op_ids.push(std.json.encode(op_id))
+                applied_count += 1i64
+            } else if kind == "upsert_wiki" {
+                let raw_p: str = j_str(payload, "path") ?? ""
+                let .Some(norm_p) = normalize_note_path(raw_p) else { return err_resp(422u16, "invalid", "Invalid wiki note path") }
+                let wpid_opt: Option<str> = j_str(payload, "projectId")
+                if wpid_opt is .Some(wp) {
+                    if !wp.trim().is_empty() {
+                        if ensure_project_access(ws, wp) is .Err(r) { return r }
+                    }
+                }
+                let wtitle: str = j_str(payload, "title") ?? norm_p
+                let wcontent: str = j_str(payload, "content") ?? ""
+                let meta: ParsedMarkdown = parse_markdown_meta(norm_p, wcontent)
+
+                let ex_opt: Option<ExistingWikiLookup> = sql.query_opt<ExistingWikiLookup>(
+                    "select id::text as id, project_id::text as project_id, immutable, title, content, layer, entity_kind, para_level, (archived_at is not null) as is_archived
+                     from wiki_notes where workspace_id = $1::uuid and path = $2 for update",
+                    [sql.text(ws.id), sql.text(norm_p)],
+                ) catch { e => return db_err_resp(e) }
+
+                if ex_opt is .Some(ex) {
+                    if ex.project_id is .Some(epid) {
+                        if ensure_project_access(ws, epid) is .Err(r) { return r }
+                    }
+                    if ex.immutable {
+                        return err_resp(403u16, "immutable_l3", "Cannot overwrite immutable L3 note: ${norm_p}")
+                    }
+                    let wlayer: str = j_str(payload, "layer") ?? ex.layer
+                    let wkind: str = j_str(payload, "entityKind") ?? ex.entity_kind
+                    let wpara: str = j_str(payload, "paraLevel") ?? ex.para_level
+                    let ver: i64 = db_i64_one(
+                        "update wiki_notes set
+                            title = $3, content = $4, layer = $5, entity_kind = $6, para_level = $7,
+                            project_id = coalesce($8::uuid, project_id),
+                            archived_at = null,
+                            tags = array(select x from jsonb_array_elements_text($9::jsonb) x),
+                            links = array(select x from jsonb_array_elements_text($10::jsonb) x),
+                            edited_by_kind = 'agent', edited_by_name = $11, version = version + 1, updated_at = now()
+                         where id = $1::uuid and workspace_id = $2::uuid and not immutable
+                         returning version::bigint as v",
+                        [
+                            sql.text(ex.id), sql.text(ws.id), sql.text(wtitle), sql.text(wcontent),
+                            sql.text(wlayer), sql.text(wkind), sql.text(wpara), sql_opt_text(wpid_opt),
+                            sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)),
+                            sql.text("승인 반영 (${by_name})"),
+                        ],
+                    ) catch { e => return db_err_resp(e) }
+                    let _ = sql.exec(
+                        "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+                         values ($1::uuid, $2::uuid, $3::int, $4, $5, 'agent', $6, '승인함 반영')",
+                        [sql.text(ex.id), sql.text(ws.id), sql.int(ver), sql.text(wtitle), sql.text(wcontent), sql.text(by_name)],
+                    ) catch { e => return db_err_resp(e) }
+                    wiki_snaps.push("{\"id\":${std.json.encode(ex.id)},\"existed\":true,\"prevTitle\":${std.json.encode(ex.title)},\"prevContent\":${std.json.encode(ex.content)},\"prevLayer\":${std.json.encode(ex.layer)},\"prevEntityKind\":${std.json.encode(ex.entity_kind)},\"prevParaLevel\":${std.json.encode(ex.para_level)},\"prevArchived\":${if ex.is_archived { "true" } else { "false" }},\"appliedVersion\":${ver}}")
+                    applied_op_ids.push(std.json.encode(op_id))
+                    applied_count += 1i64
+                } else {
+                    let wlayer: str = j_str(payload, "layer") ?? "l2"
+                    let wkind: str = j_str(payload, "entityKind") ?? "concept"
+                    let wpara: str = j_str(payload, "paraLevel") ?? "resource"
+                    let nid_opt: Option<str> = db_str_opt(
+                        "insert into wiki_notes (workspace_id, project_id, para_level, layer, entity_kind, immutable, path, title, content, frontmatter, tags, links, edited_by_kind, edited_by_name, version)
+                         values ($1::uuid, $2::uuid, $3, $4, $5, false, $6, $7, $8, '{}'::jsonb,
+                                 array(select x from jsonb_array_elements_text($9::jsonb) x),
+                                 array(select x from jsonb_array_elements_text($10::jsonb) x),
+                                 'agent', $11, 1)
+                         returning id::text as v",
+                        [
+                            sql.text(ws.id), sql_opt_text(wpid_opt), sql.text(wpara), sql.text(wlayer), sql.text(wkind),
+                            sql.text(norm_p), sql.text(wtitle), sql.text(wcontent),
+                            sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)),
+                            sql.text("승인 반영 (${by_name})"),
+                        ],
+                    ) catch { e => return db_err_resp(e) }
+                    let .Some(nid) = nid_opt else { return err_resp(500u16, "db", "Failed to create wiki note") }
+                    let _ = sql.exec(
+                        "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+                         values ($1::uuid, $2::uuid, 1, $3, $4, 'agent', $5, '승인함 생성')",
+                        [sql.text(nid), sql.text(ws.id), sql.text(wtitle), sql.text(wcontent), sql.text(by_name)],
+                    ) catch { e => return db_err_resp(e) }
+                    wiki_snaps.push("{\"id\":${std.json.encode(nid)},\"existed\":false,\"prevTitle\":\"\",\"prevContent\":\"\",\"appliedVersion\":1}")
+                    applied_op_ids.push(std.json.encode(op_id))
+                    applied_count += 1i64
+                }
+            } else {
+                return err_resp(422u16, "invalid", "Unknown op kind: ${kind}")
+            }
+        }
+
+        if applied_count == 0i64 {
+            return err_resp(422u16, "invalid", "No operations selected to apply")
+        }
+
+        let snap_json: str = "{\"appliedCount\":${applied_count},\"appliedOpIds\":[${std.text.join(applied_op_ids, ",")}],\"roleIds\":[${std.text.join(created_roles, ",")}],\"goalIds\":[${std.text.join(created_goals, ",")}],\"projectIds\":[${std.text.join(created_projects, ",")}],\"taskIds\":[${std.text.join(created_tasks, ",")}],\"wikiSnapshots\":[${std.text.join(wiki_snaps, ",")}]}"
+        let upd: i64 = sql.exec(
+            "update dream_proposals set status = 'applied', snapshot_json = $3::jsonb, applied_at = now()
+             where workspace_id = $1::uuid and id = $2::uuid and status = 'pending'",
+            [sql.text(ws.id), sql.text(id), sql.text(snap_json)],
+        ) catch { e => return db_err_resp(e) }
+        if upd == 0i64 {
+            return err_resp(409u16, "conflict", "Proposal status changed concurrently")
+        }
+    }
+
+    sql.Db.commit(tx_id) catch { e => return db_err_resp(e) }
+    committed = true
+    match load_proposal_json(ws.id, ws.user_id, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+@derive(sql.Row)
+priv struct RevertNoteRow {
+    pub path: str,
+    pub project_id: Option<str>,
+    pub immutable: bool,
+}
+
+pub fn handle_dream_proposal_revert(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let by_name: str = actor_display_name(ws.user_id)
+
+    let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred) catch { e => return db_err_resp(e) }
+    let committed: bool = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(tx_id)).ok() }
+    }
+
+    provide { sql.InTx(tx_id) } {
+        let lock_opt: Option<ProposalLockRow> = sql.query_opt<ProposalLockRow>(
+            "select status, ops_json::text as ops_str, coalesce(snapshot_json::text, '{}') as snap_str
+             from dream_proposals where workspace_id = $1::uuid and id = $2::uuid for update",
+            [sql.text(ws.id), sql.text(id)],
+        ) catch { e => return db_err_resp(e) }
+        let .Some(prow) = lock_opt else { return err_resp(404u16, "not_found", "not found") }
+        if prow.status != "applied" {
+            return err_resp(409u16, "conflict", "적용된 제안만 되돌릴 수 있어요")
+        }
+
+        let snap: std.json.Value = std.json.decode<std.json.Value>(prow.snap_str) catch { _ => return err_resp(500u16, "bad_snap", "스냅샷 JSON 오류") }
+
+        for tid in j_str_list(snap, "taskIds") {
+            if !is_uuid(tid) { continue }
+            let t_exists: bool = db_bool_one("select exists(select 1 from tasks where workspace_id = $1::uuid and id = $2::uuid) as v", [sql.text(ws.id), sql.text(tid)]) catch { e => return db_err_resp(e) }
+            if !t_exists { continue }
+            if ensure_task_access(ws, tid) is .Err(r) { return r }
+            let _ = sql.exec("delete from tasks where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(tid)]) catch { e => return db_err_resp(e) }
+        }
+        for pid in j_str_list(snap, "projectIds") {
+            if !is_uuid(pid) { continue }
+            let p_exists: bool = db_bool_one("select exists(select 1 from projects where workspace_id = $1::uuid and id = $2::uuid) as v", [sql.text(ws.id), sql.text(pid)]) catch { e => return db_err_resp(e) }
+            if !p_exists { continue }
+            if ensure_project_access(ws, pid) is .Err(r) { return r }
+            let _ = sql.exec("delete from projects where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(pid)]) catch { e => return err_resp(409u16, "revert_conflict", "Cannot revert project while dependent records still exist (${std.text.show(e)})") }
+        }
+        for gid in j_str_list(snap, "goalIds") {
+            if !is_uuid(gid) { continue }
+            let _ = sql.exec("delete from goals where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(gid)]) catch { e => return db_err_resp(e) }
+        }
+        for rid in j_str_list(snap, "roleIds") {
+            if !is_uuid(rid) { continue }
+            let _ = sql.exec("delete from life_roles where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(rid)]) catch { e => return err_resp(409u16, "revert_conflict", "Cannot revert role while dependent records still exist (${std.text.show(e)})") }
+        }
+        for ws_item in j_val_list(snap, "wikiSnapshots") {
+            let nid: str = j_str(ws_item, "id") ?? ""
+            if !is_uuid(nid) { continue }
+            let nrow_opt: Option<RevertNoteRow> = sql.query_opt<RevertNoteRow>(
+                "select path, project_id::text as project_id, immutable from wiki_notes where workspace_id = $1::uuid and id = $2::uuid for update",
+                [sql.text(ws.id), sql.text(nid)],
+            ) catch { e => return db_err_resp(e) }
+            let .Some(nrow) = nrow_opt else { continue }
+            if nrow.project_id is .Some(epid) {
+                if ensure_project_access(ws, epid) is .Err(r) { return r }
+            }
+            if nrow.immutable {
+                return err_resp(403u16, "immutable_l3", "Cannot revert immutable L3 note")
+            }
+            let existed: bool = j_bool(ws_item, "existed") ?? false
+            if existed {
+                let pt: str = j_str(ws_item, "prevTitle") ?? ""
+                let pc: str = j_str(ws_item, "prevContent") ?? ""
+                let pl: Option<str> = j_str(ws_item, "prevLayer")
+                let pek: Option<str> = j_str(ws_item, "prevEntityKind")
+                let ppl: Option<str> = j_str(ws_item, "prevParaLevel")
+                let parch: bool = j_bool(ws_item, "prevArchived") ?? false
+                let pmeta: ParsedMarkdown = parse_markdown_meta(nrow.path, pc)
+                let ver: i64 = db_i64_one(
+                    "update wiki_notes set
+                        title = $3, content = $4,
+                        layer = coalesce($5, layer),
+                        entity_kind = coalesce($6, entity_kind),
+                        para_level = coalesce($7, para_level),
+                        archived_at = case when $8 then coalesce(archived_at, now()) else null end,
+                        tags = array(select x from jsonb_array_elements_text($9::jsonb) x),
+                        links = array(select x from jsonb_array_elements_text($10::jsonb) x),
+                        version = version + 1, updated_at = now()
+                     where workspace_id = $1::uuid and id = $2::uuid and not immutable
+                     returning version::bigint as v",
+                    [
+                        sql.text(ws.id), sql.text(nid), sql.text(pt), sql.text(pc),
+                        sql_opt_text(pl), sql_opt_text(pek), sql_opt_text(ppl), sql.bool(parch),
+                        sql.text(vec_to_pg_array_json(pmeta.tags)), sql.text(vec_to_pg_array_json(pmeta.links)),
+                    ],
+                ) catch { e => return db_err_resp(e) }
+                let _ = sql.exec(
+                    "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+                     values ($1::uuid, $2::uuid, $3::int, $4, $5, 'human', $6, '승인함 되돌리기')",
+                    [sql.text(nid), sql.text(ws.id), sql.int(ver), sql.text(pt), sql.text(pc), sql.text(by_name)],
+                ) catch { e => return db_err_resp(e) }
+            } else {
+                let _ = sql.exec("delete from wiki_notes where workspace_id = $1::uuid and id = $2::uuid and not immutable", [sql.text(ws.id), sql.text(nid)]) catch { e => return db_err_resp(e) }
+            }
+        }
+
+        let upd: i64 = sql.exec(
+            "update dream_proposals set status = 'reverted', reverted_at = now()
+             where workspace_id = $1::uuid and id = $2::uuid and status = 'applied'",
+            [sql.text(ws.id), sql.text(id)],
+        ) catch { e => return db_err_resp(e) }
+        if upd == 0i64 {
+            return err_resp(409u16, "conflict", "Proposal status changed concurrently")
+        }
+    }
+
+    sql.Db.commit(tx_id) catch { e => return db_err_resp(e) }
+    committed = true
+    match load_proposal_json(ws.id, ws.user_id, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+pub fn handle_dream_proposal_reject(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let vis_sql: str = proposal_visibility_where_sql()
+    let can_see: bool = db_bool_one(
+        "select exists(select 1 from dream_proposals dp where dp.workspace_id = $1::uuid and dp.id = $3::uuid ${vis_sql}) as v",
+        [sql.text(ws.id), sql.text(ws.user_id), sql.text(id)],
+    ) catch { e => return db_err_resp(e) }
+    if !can_see { return err_resp(404u16, "not_found", "not found") }
+    let n: i64 = sql.exec(
+        "update dream_proposals set status = 'rejected' where workspace_id = $1::uuid and id = $2::uuid and status = 'pending'",
+        [sql.text(ws.id), sql.text(id)],
+    ) catch { e => return db_err_resp(e) }
+    if n == 0i64 { return err_resp(409u16, "conflict", "대기 중인 제안이 아니에요") }
+    match load_proposal_json(ws.id, ws.user_id, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+// ---------- 5. AI 대화 붙여넣기 → L3 원본 저장 + 신년계획·ledger·위키 정리 제안 파서 ----------
+
+pub struct ParsedBootstrap {
+    pub identity: str,
+    pub roles: Vec<str>,
+    pub goals: Vec<str>,
+    pub projects: Vec<str>,
+    pub tasks: Vec<str>,
+    pub people: Vec<str>,
+    pub principles: Vec<str>,
+}
+
+priv fn strip_bullet(line: str) -> str {
+    let t: str = line.trim().clone()
+    if t.starts_with("- [ ] ") { return t[6u64..t.len()].trim().clone() }
+    if t.starts_with("- ") || t.starts_with("* ") { return t[2u64..t.len()].trim().clone() }
+    if t.starts_with("• ") { return t[4u64..t.len()].trim().clone() }
+    if t.len() >= 3u64 && t.byte(0u64) >= '0' && t.byte(0u64) <= '9' && t.byte(1u64) == '.' && t.byte(2u64) == ' ' {
+        return t[3u64..t.len()].trim().clone()
+    }
+    t
+}
+
+pub fn parse_bootstrap_text(raw: str) -> ParsedBootstrap {
+    let identity: str = ""
+    let roles: Vec<str> = []
+    let goals: Vec<str> = []
+    let projects: Vec<str> = []
+    let tasks: Vec<str> = []
+    let people: Vec<str> = []
+    let principles: Vec<str> = []
+
+    // First try JSON extraction if a ```json ... ``` fence or raw JSON object is present
+    let json_candidate: Option<str> = if raw.trim().starts_with("{") {
+        .Some(raw.trim().clone())
+    } else if raw.contains("```json") {
+        let s_opt: Option<u64> = try raw.find("```json")
+        if s_opt is .Some(si) {
+            let after: str = raw[(si + 7u64)..raw.len()].clone()
+            let e_opt: Option<u64> = try after.find("```")
+            if e_opt is .Some(ei) { .Some(after[0u64..ei].trim().clone()) } else { .None }
+        } else { .None }
+    } else { .None }
+
+    if json_candidate is .Some(jc) {
+        let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(jc)
+        if parsed is .Ok(v) {
+            identity = j_str(v, "identity") ?? ""
+            for r in j_str_list(v, "roles") { if !r.trim().is_empty() { roles.push(r.trim().clone()) } }
+            for g in j_str_list(v, "goals") { if !g.trim().is_empty() { goals.push(g.trim().clone()) } }
+            for p in j_str_list(v, "projects") { if !p.trim().is_empty() { projects.push(p.trim().clone()) } }
+            for t in j_str_list(v, "tasks") { if !t.trim().is_empty() { tasks.push(t.trim().clone()) } }
+            for pe in j_str_list(v, "people") { if !pe.trim().is_empty() { people.push(pe.trim().clone()) } }
+            for pr in j_str_list(v, "principles") { if !pr.trim().is_empty() { principles.push(pr.trim().clone()) } }
+            if !roles.is_empty() || !goals.is_empty() || !projects.is_empty() || !tasks.is_empty() || !principles.is_empty() {
+                return ParsedBootstrap {
+                    identity: identity, roles: roles, goals: goals, projects: projects,
+                    tasks: tasks, people: people, principles: principles,
+                }
+            }
+        }
+    }
+
+    // Fallback: deterministic Korean + English Markdown section parser
+    let section: str = ""
+    for line in raw.lines() {
+        let t: str = line.trim().clone()
+        if t.is_empty() || t.starts_with("```") { continue }
+        if t.starts_with("#") {
+            let low: str = std.text.ascii_lower_str(t)
+            if low.contains("정체성") || low.contains("소개") || low.contains("identity") || low.contains("who") {
+                section = "identity"
+            } else if low.contains("역할") || low.contains("role") {
+                section = "roles"
+            } else if low.contains("목표") || low.contains("신년") || low.contains("goal") {
+                section = "goals"
+            } else if low.contains("프로젝트") || low.contains("project") {
+                section = "projects"
+            } else if low.contains("할 일") || low.contains("할일") || low.contains("액션") || low.contains("task") || low.contains("action") {
+                section = "tasks"
+            } else if low.contains("사람") || low.contains("인물") || low.contains("관계") || low.contains("people") || low.contains("person") {
+                section = "people"
+            } else if low.contains("원칙") || low.contains("성향") || low.contains("실수") || low.contains("교훈") || low.contains("principle") || low.contains("memory") || low.contains("preference") {
+                section = "principles"
+            }
+            continue
+        }
+        let item: str = strip_bullet(t)
+        if item.is_empty() { continue }
+        if section == "identity" {
+            if identity.is_empty() { identity = item } else { identity.push(" "); identity.push(item) }
+        } else if section == "roles" {
+            roles.push(item)
+        } else if section == "goals" {
+            goals.push(item)
+        } else if section == "projects" {
+            projects.push(item)
+        } else if section == "tasks" {
+            tasks.push(item)
+        } else if section == "people" {
+            people.push(item)
+        } else if section == "principles" {
+            principles.push(item)
+        }
+    }
+
+    ParsedBootstrap {
+        identity: identity, roles: roles, goals: goals, projects: projects,
+        tasks: tasks, people: people, principles: principles,
+    }
+}
+
+pub fn handle_bootstrap_parse(req: http.Request, slug: str) -> http.Response needs { sql.Db, std.sys.Random } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let raw_text: str = (j_str(body, "rawText") ?? "").trim().clone()
+    if raw_text.is_empty() {
+        return err_resp(422u16, "invalid", "AI 대화 추출 결과를 붙여넣어 주세요")
+    }
+    let platform: str = j_str(body, "sourcePlatform") ?? "AI Chat"
+    let year: str = j_str(body, "year") ?? "2027"
+    let day: str = today_ymd_db()
+    let hhmm: str = now_hhmm_db().replace(":", "")
+    let uniq: str = match random_token_b64(4u64) { .Ok(t) => std.text.ascii_lower_str(t).replace("_", "").replace("-", ""), .Err(r) => return r }
+    let raw_path: str = "30-Chronicle/bootstrap-${day}-${hhmm}-${uniq}.md"
+    let raw_md: str = "---\ntype: bootstrap-raw\nlayer: l3\nimmutable: true\nsource: ${platform}\ntags: [l3, bootstrap, new-year]\n---\n\n# ${year} AI 대화 가져오기 원문 (${platform})\n\n${raw_text}\n"
+    let by_name: str = actor_display_name(ws.user_id)
+
+    let raw_note_id: str = db_str_opt(
+        "insert into wiki_notes (workspace_id, para_level, layer, entity_kind, immutable, path, title, content, frontmatter, tags, links, edited_by_kind, edited_by_name, version)
+         values ($1::uuid, 'inbox', 'l3', 'bootstrap', true, $2, $3, $4, '{}'::jsonb, array['l3','bootstrap','new-year'], '{}', 'human', $5, 1)
+         returning id::text as v",
+        [sql.text(ws.id), sql.text(raw_path), sql.text("${year} 가져오기 원문 (${platform})"), sql.text(raw_md), sql.text(by_name)],
+    ) catch { e => return db_err_resp(e) } ?? ""
+
+    let parsed: ParsedBootstrap = parse_bootstrap_text(raw_text)
+    let ops_parts: Vec<str> = []
+    let op_seq: i64 = 1i64
+
+    // 1. Roles
+    for r in parsed.roles {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"create_role\",\"label\":${std.json.encode("역할 등록: ${r}")},\"summary\":\"플래너 역할 목록에 추가\",\"before\":\"(없음)\",\"after\":${std.json.encode("역할: ${r}")},\"payload\":{\"name\":${std.json.encode(r)},\"statement\":\"\"}}")
+    }
+    // 2. Goals
+    for g in parsed.goals {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"create_goal\",\"label\":${std.json.encode("${year} 목표: ${g}")},\"summary\":\"목표(Goals)에 추가\",\"before\":\"(없음)\",\"after\":${std.json.encode("목표: ${g} (기한: ${year}-12-31)")},\"payload\":{\"title\":${std.json.encode(g)},\"dueOn\":${std.json.encode("${year}-12-31")}}}")
+    }
+    // 3. Projects + L2 Project Wiki
+    for p in parsed.projects {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"create_project\",\"label\":${std.json.encode("프로젝트 추가: ${p}")},\"summary\":\"프로젝트 ledger(L3 Project)에 추가\",\"before\":\"(없음)\",\"after\":${std.json.encode("프로젝트: ${p}")},\"payload\":{\"name\":${std.json.encode(p)},\"treeLevel\":\"project\",\"summary\":\"AI 대화 가져오기로 생성\"}}")
+        let wid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        let pslug: str = sanitize_slug(p)
+        let wpath: str = "10-Projects/${pslug}.md"
+        let wmd: str = "---\ntype: entity\nlevel: project\nlayer: l2\ntags: [project, bootstrap]\n---\n\n# ${p}\n\n## Current\n\n- ${year} 핵심 프로젝트로 등록됨. [[Core Context]] 참조.\n\n## History\n\n- **${day}** — ${platform} 대화 가져오기 원문에서 추출.[^b1]\n\n## Open Questions\n\n- 이번 주 첫 실행 마일스톤 확정 필요.\n\n## Sources\n\n[^b1]: `${raw_path}`\n"
+        ops_parts.push("{\"id\":${std.json.encode(wid)},\"kind\":\"upsert_wiki\",\"label\":${std.json.encode("L2 프로젝트 위키: ${wpath}")},\"summary\":\"Current/History/Open Questions 구조로 문서 생성\",\"before\":\"(신규 문서)\",\"after\":${std.json.encode("## Current\n- ${p} 프로젝트 초기 문서")},\"payload\":{\"path\":${std.json.encode(wpath)},\"title\":${std.json.encode(p)},\"layer\":\"l2\",\"entityKind\":\"project\",\"paraLevel\":\"project\",\"content\":${std.json.encode(wmd)}}}")
+    }
+    // 4. People L2 Wiki
+    for pe in parsed.people {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        let pslug: str = sanitize_slug(pe)
+        let wpath: str = "20-Wiki/People/${pslug}.md"
+        let wmd: str = "---\ntype: person\nlayer: l2\ntags: [people, bootstrap]\n---\n\n# ${pe}\n\n## Current\n\n- ${year} 주요 협업·관계 인물.\n\n## History\n\n- **${day}** — ${platform} 대화 가져오기에서 추출.[^b1]\n\n## Sources\n\n[^b1]: `${raw_path}`\n"
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"upsert_wiki\",\"label\":${std.json.encode("L2 인물 위키: ${pe}")},\"summary\":\"사람별 맥락 문서 생성\",\"before\":\"(신규 문서)\",\"after\":${std.json.encode("인물 페이지: ${wpath}")},\"payload\":{\"path\":${std.json.encode(wpath)},\"title\":${std.json.encode(pe)},\"layer\":\"l2\",\"entityKind\":\"person\",\"paraLevel\":\"resource\",\"content\":${std.json.encode(wmd)}}}")
+    }
+    // 5. Tasks
+    for t in parsed.tasks {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"create_task\",\"label\":${std.json.encode("이번 주 할 일: ${t}")},\"summary\":\"DAY/WEEK 플래너에 즉시 실행 항목 추가\",\"before\":\"(없음)\",\"after\":${std.json.encode("할 일: ${t} (예정: ${day})")},\"payload\":{\"title\":${std.json.encode(t)},\"plannedOn\":${std.json.encode(day)},\"dueOn\":${std.json.encode(day)}}}")
+    }
+    // 6. L1 Core Context update if identity or roles present
+    if !parsed.identity.is_empty() || !parsed.roles.is_empty() {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        let roles_md: str = ""
+        for r in parsed.roles { roles_md.push("- **${r}**\n") }
+        let cc_md: str = "---\ntype: core-context\nlayer: l1\nbudget_chars: 12000\ntags: [l1, briefing, core-context]\n---\n\n# Core Context (L1 핵심 브리핑)\n\n## 1. 정체성\n\n${parsed.identity}\n\n## 2. ${year} 핵심 역할\n\n${roles_md}\n## Sources\n\n- `${raw_path}`\n"
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"upsert_wiki\",\"label\":\"L1 Core Context 갱신\",\"summary\":\"정체성과 핵심 역할을 L1 브리핑에 반영\",\"before\":\"기존 Core Context.md\",\"after\":${std.json.encode("정체성 + 역할 ${parsed.roles.len()}개 반영")},\"payload\":{\"path\":\"00-Briefing/Core Context.md\",\"title\":\"Core Context\",\"layer\":\"l1\",\"entityKind\":\"core_context\",\"paraLevel\":\"area\",\"content\":${std.json.encode(cc_md)}}}")
+    }
+    // 7. L1 Memory Briefing update if principles present
+    if !parsed.principles.is_empty() {
+        let oid: str = "boot-${op_seq}"
+        op_seq += 1i64
+        let pr_md: str = ""
+        for pr in parsed.principles { pr_md.push("1. ${pr}\n") }
+        let mb_md: str = "---\ntype: memory-briefing\nlayer: l1\nbudget_chars: 12000\ntags: [l1, briefing, memory]\n---\n\n# Memory Briefing (L1 작업 원칙 · 12,000자 상한)\n\n## 검증된 작업 원칙·교훈\n\n${pr_md}\n## Sources\n\n- `${raw_path}`\n"
+        ops_parts.push("{\"id\":${std.json.encode(oid)},\"kind\":\"upsert_wiki\",\"label\":\"L1 Memory Briefing 갱신\",\"summary\":\"추출된 작업 원칙·반복 실수 교훈을 L1에 반영\",\"before\":\"기존 Memory Briefing.md\",\"after\":${std.json.encode("원칙 ${parsed.principles.len()}건 반영")},\"payload\":{\"path\":\"00-Briefing/Memory Briefing.md\",\"title\":\"Memory Briefing\",\"layer\":\"l1\",\"entityKind\":\"memory_briefing\",\"paraLevel\":\"area\",\"content\":${std.json.encode(mb_md)}}}")
+    }
+
+    if ops_parts.is_empty() {
+        let fb_title: str = "${year} AI 대화 정리"
+        ops_parts.push("{\"id\":\"boot-1\",\"kind\":\"upsert_wiki\",\"label\":\"L2 요약 노트 생성: 20-Wiki/Bootstrap-Summary.md\",\"summary\":\"자유 형식 원문을 L2 초안으로 정리\",\"before\":\"(신규 문서)\",\"after\":\"원문 링크 포함 초안 생성\",\"payload\":{\"path\":\"20-Wiki/Bootstrap-Summary.md\",\"title\":${std.json.encode(fb_title)},\"layer\":\"l2\",\"entityKind\":\"concept\",\"paraLevel\":\"resource\",\"content\":${std.json.encode("# ${fb_title}\n\n## Current\n\n${raw_text}\n\n## Sources\n\n- `${raw_path}`\n")}}}")
+    }
+
+    let ops_json: str = "[${std.text.join(ops_parts, ",")}]"
+    let summary: str = "${platform} 대화 원문을 L3 불변 원본(${raw_path})에 보관하고, 역할 ${parsed.roles.len()}·목표 ${parsed.goals.len()}·프로젝트 ${parsed.projects.len()}·할 일 ${parsed.tasks.len()}·사람 ${parsed.people.len()}·원칙 ${parsed.principles.len()}건으로 정리 제안을 만들었습니다."
+    match create_dream_proposal_db(ws.id, ws.user_id, .Some(raw_note_id), "bootstrap", "${year} AI 대화 가져오기 & 신년 계획 제안", summary, "${platform} Import", ops_json) {
+        .Ok(j) => json_resp(201u16, j),
+        .Err(r) => r,
+    }
+}
+
+// ---------- Blood 단위 테스트 ----------
+
+test "strip_bullet_unicode_bullet" {
+    assert(strip_bullet("• 한글 불릿 항목") == "한글 불릿 항목")
+    assert(strip_bullet("- 일반 항목") == "일반 항목")
+    assert(strip_bullet("1. 번호 항목") == "번호 항목")
+}
+
+test "j_int_parses_json_numbers" {
+    let v: std.json.Value = std.json.decode<std.json.Value>("{\"priority\":1,\"days\":90}")?
+    assert(j_int(v, "priority") == .Some(1i64))
+    assert(j_int(v, "days") == .Some(90i64))
+}
+
+test "sanitize_slug_korean_utf8" {
+    assert(sanitize_slug("E2E 검증 기록 / 테스트") == "E2E-검증-기록---테스트")
+}
+
+test "parse_bootstrap_markdown_sections" {
+    let sample: str = "## 정체성\n오픈소스 제품 빌더\n## 역할\n- 제품 빌더\n- 팀 리드\n## 신년 목표\n- Accord 오픈소스 공개\n## 프로젝트\n- Accord\n## 사람\n- 민수\n## 이번 주 할 일\n- 릴리스 노트 작성\n## 작업 원칙\n- 결론 먼저 제시\n"
+    let p: ParsedBootstrap = parse_bootstrap_text(sample)
+    assert(p.roles.len() == 2u64)
+    assert(p.goals.len() == 1u64)
+    assert(p.projects.len() == 1u64)
+    assert(p.people.len() == 1u64)
+    assert(p.tasks.len() == 1u64)
+    assert(p.principles.len() == 1u64)
+}
+
+test "parse_bootstrap_json_fence" {
+    let sample: str = "여기에 정리했습니다:\n```json\n{\"identity\":\"Builder\",\"roles\":[\"Founder\"],\"goals\":[\"Ship v1\"],\"projects\":[\"Accord\"],\"tasks\":[\"Publish\"],\"people\":[\"Alex\"],\"principles\":[\"Verify first\"]}\n```"
+    let p: ParsedBootstrap = parse_bootstrap_text(sample)
+    assert(p.identity == "Builder")
+    assert(p.roles.len() == 1u64)
+    assert(p.projects.len() == 1u64)
+    assert(p.principles.len() == 1u64)
+}

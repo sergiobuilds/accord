@@ -1,0 +1,1172 @@
+namespace accord_blood
+
+// ---------- 역할 (life_roles) ----------
+
+pub fn handle_roles_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let all: bool = query_bool(query, "all")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', r.id, 'name', r.name, 'color', r.color, 'position', r.position,
+            'statement', r.statement, 'archived', r.archived, 'version', r.version,
+            'valueIds', coalesce((select jsonb_agg(rv.value_id order by v.position, v.created_at)
+                                  from role_values rv join core_values v on v.id = rv.value_id where rv.role_id = r.id), '[]'::jsonb),
+            'goalCount', (select count(*) from goal_roles gr join goals g on g.id = gr.goal_id where gr.role_id = r.id and g.status = 'active')
+         ) order by r.position, r.name), '[]'::jsonb)::text as j
+         from life_roles r where r.workspace_id = $1::uuid and ($2 or not r.archived)",
+        [sql.text(ws.id), sql.bool(all)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_roles_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    let color: str = j_str(body, "color") ?? "#2aa7b8"
+    let stmt: str = j_str(body, "statement") ?? ""
+    if name.is_empty() { return err_resp(422u16, "invalid", "역할 이름을 써 주세요") }
+    let rid: str = db_str_opt(
+        "insert into life_roles (workspace_id, name, color, statement, position)
+         values ($1::uuid, $2, $3, $4, (select coalesce(max(position), -1) + 1 from life_roles where workspace_id = $1::uuid))
+         returning id::text as v",
+        [sql.text(ws.id), sql.text(name), sql.text(color), sql.text(stmt)],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    for vid in j_str_list(body, "valueIds") {
+        let _ = sql.exec("insert into role_values (workspace_id, role_id, value_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(rid), sql.text(vid)]) catch { _ => 0i64 }
+    }
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'id', r.id, 'name', r.name, 'color', r.color, 'position', r.position,
+            'statement', r.statement, 'archived', r.archived, 'version', r.version,
+            'valueIds', coalesce((select jsonb_agg(rv.value_id) from role_values rv where rv.role_id = r.id), '[]'::jsonb),
+            'goalCount', 0
+         )::text as j from life_roles r where r.id = $1::uuid",
+        [sql.text(rid)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_roles_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let _ = sql.exec(
+        "update life_roles set
+            name = coalesce(nullif(trim($3), ''), name),
+            color = coalesce($4, color),
+            statement = coalesce($5, statement),
+            archived = coalesce($6, archived),
+            position = coalesce($7::int, position),
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid",
+        [
+            sql.text(ws.id), sql.text(id),
+            sql_opt_text(j_str(body, "name")),
+            sql_opt_text(j_str(body, "color")),
+            sql_opt_text(j_str(body, "statement")),
+            sql_opt_bool(j_bool(body, "archived")),
+            sql_opt_int(j_int(body, "position")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    if j_has(body, "valueIds") {
+        let _ = sql.exec("delete from role_values where workspace_id = $1::uuid and role_id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { _ => 0i64 }
+        for vid in j_str_list(body, "valueIds") {
+            let _ = sql.exec("insert into role_values (workspace_id, role_id, value_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(id), sql.text(vid)]) catch { _ => 0i64 }
+        }
+    }
+    let j_opt: Option<str> = db_json_opt(
+        "select jsonb_build_object(
+            'id', r.id, 'name', r.name, 'color', r.color, 'position', r.position,
+            'statement', r.statement, 'archived', r.archived, 'version', r.version,
+            'valueIds', coalesce((select jsonb_agg(rv.value_id) from role_values rv where rv.role_id = r.id), '[]'::jsonb),
+            'goalCount', (select count(*) from goal_roles gr join goals g on g.id = gr.goal_id where gr.role_id = r.id and g.status = 'active')
+         )::text as j from life_roles r where r.workspace_id = $1::uuid and r.id = $2::uuid",
+        [sql.text(ws.id), sql.text(id)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+// ---------- Core Values, Principles, & Direction Notes ----------
+
+pub fn handle_values_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', v.id, 'name', v.name, 'description', v.description, 'position', v.position, 'version', v.version,
+            'goalCount', (select count(*) from goal_values gv join goals g on g.id = gv.goal_id where gv.value_id = v.id and g.status = 'active'),
+            'roleCount', (select count(*) from role_values rv where rv.value_id = v.id)
+         ) order by v.position, v.created_at), '[]'::jsonb)::text as j
+         from core_values v where v.workspace_id = $1::uuid",
+        [sql.text(ws.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_values_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    let desc: str = j_str(body, "description") ?? ""
+    if name.is_empty() { return err_resp(422u16, "invalid", "가치 이름을 써 주세요") }
+    let j: str = db_json_one(
+        "insert into core_values (workspace_id, name, description, position)
+         values ($1::uuid, $2, $3, (select coalesce(max(position), -1) + 1 from core_values where workspace_id = $1::uuid))
+         returning jsonb_build_object('id', id, 'name', name, 'description', description, 'position', position, 'version', version, 'goalCount', 0, 'roleCount', 0)::text as j",
+        [sql.text(ws.id), sql.text(name), sql.text(desc)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_values_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update core_values v set
+            name = coalesce(nullif(trim($3), ''), v.name),
+            description = coalesce($4, v.description),
+            position = coalesce($5::int, v.position),
+            version = v.version + 1
+         where v.workspace_id = $1::uuid and v.id = $2::uuid
+         returning jsonb_build_object('id', v.id, 'name', v.name, 'description', v.description, 'position', v.position, 'version', v.version,
+            'goalCount', (select count(*) from goal_values gv where gv.value_id = v.id),
+            'roleCount', (select count(*) from role_values rv where rv.value_id = v.id))::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "name")), sql_opt_text(j_str(body, "description")), sql_opt_int(j_int(body, "position"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_values_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let n: i64 = sql.exec("delete from core_values where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    if n == 0i64 { return err_resp(404u16, "not_found", "not found") }
+    no_content_resp()
+}
+
+pub fn handle_missions_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let kind: Option<str> = query_param(query, "kind")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object('id', id, 'kind', kind, 'body', body, 'createdAt', created_at) order by created_at desc), '[]'::jsonb)::text as j
+         from mission_versions where workspace_id = $1::uuid and ($2::text is null or kind = $2)",
+        [sql.text(ws.id), sql_opt_text(kind)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_missions_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let kind: str = j_str(body, "kind") ?? "personal"
+    let text_body: str = j_str(body, "body") ?? ""
+    let j: str = db_json_one(
+        "insert into mission_versions (workspace_id, kind, body) values ($1::uuid, $2, $3)
+         returning jsonb_build_object('id', id, 'kind', kind, 'body', body, 'createdAt', created_at)::text as j",
+        [sql.text(ws.id), sql.text(kind), sql.text(text_body)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_direction_notes_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'writtenOn', written_on, 'title', title, 'body', body, 'status', status, 'createdAt', created_at, 'version', version
+         ) order by written_on desc, created_at desc), '[]'::jsonb)::text as j
+         from direction_notes where workspace_id = $1::uuid",
+        [sql.text(ws.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_direction_notes_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j: str = db_json_one(
+        "insert into direction_notes (workspace_id, written_on, title, body, status)
+         values ($1::uuid, coalesce($2::date, (now() at time zone 'Asia/Seoul')::date), coalesce($3, ''), coalesce($4, ''), coalesce($5, 'exploring'))
+         returning jsonb_build_object('id', id, 'writtenOn', written_on, 'title', title, 'body', body, 'status', status, 'createdAt', created_at, 'version', version)::text as j",
+        [sql.text(ws.id), sql_opt_text(j_str(body, "writtenOn")), sql_opt_text(j_str(body, "title")), sql_opt_text(j_str(body, "body")), sql_opt_text(j_str(body, "status"))],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_direction_notes_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update direction_notes set
+            written_on = coalesce($3::date, written_on),
+            title = coalesce($4, title),
+            body = coalesce($5, body),
+            status = coalesce($6, status),
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'writtenOn', written_on, 'title', title, 'body', body, 'status', status, 'createdAt', created_at, 'version', version)::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "writtenOn")), sql_opt_text(j_str(body, "title")), sql_opt_text(j_str(body, "body")), sql_opt_text(j_str(body, "status"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_direction_notes_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from direction_notes where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+// ---------- 목표와 단계 (goals, goal_steps) ----------
+
+priv fn goal_json_sql(uid_param: str) -> str {
+    "jsonb_build_object(
+        'id', g.id, 'title', g.title, 'statement', g.statement, 'status', g.status,
+        'dueOn', g.due_on, 'measure', g.measure, 'unit', g.unit,
+        'targetValue', g.target_value, 'currentValue', g.current_value,
+        'position', g.position, 'version', g.version, 'createdAt', g.created_at, 'updatedAt', g.updated_at,
+        'roleIds', coalesce((select jsonb_agg(gr.role_id) from goal_roles gr where gr.goal_id = g.id), '[]'::jsonb),
+        'valueIds', coalesce((select jsonb_agg(gv.value_id) from goal_values gv where gv.goal_id = g.id), '[]'::jsonb),
+        'steps', coalesce((
+            select jsonb_agg(jsonb_build_object(
+                'id', s.id, 'title', s.title, 'dueOn', s.due_on, 'taskId', s.task_id, 'projectId', s.project_id,
+                'eventId', s.event_id, 'doneAt', s.done_at, 'position', s.position, 'version', s.version,
+                'link', case
+                    when s.project_id is not null and can_access_project(g.workspace_id, s.project_id, ${uid_param}::uuid) then jsonb_build_object('kind', 'project', 'label', coalesce((select p.name from projects p where p.id = s.project_id), '프로젝트'), 'done', s.done_at is not null)
+                    when s.task_id is not null and exists(select 1 from tasks t where t.id = s.task_id and (t.project_id is null or can_access_project(g.workspace_id, t.project_id, ${uid_param}::uuid))) then jsonb_build_object('kind', 'task', 'label', coalesce((select case when t.planned_on is not null then to_char(t.planned_on, 'MM.DD') else '주요업무' end from tasks t where t.id = s.task_id), '업무'), 'done', coalesce((select t.status = 'done' from tasks t where t.id = s.task_id), s.done_at is not null))
+                    else null
+                end
+            ) order by s.position, s.created_at)
+            from goal_steps s where s.goal_id = g.id
+        ), '[]'::jsonb),
+        'progress', case
+            when g.target_value is not null and g.target_value > 0 then least(1.0, greatest(0.0, coalesce(g.current_value, 0) / g.target_value))
+            when (select count(*) from goal_steps s where s.goal_id = g.id) > 0 then
+                (select count(*) filter (where s.done_at is not null)::float8 / count(*)::float8 from goal_steps s where s.goal_id = g.id)
+            else null
+        end,
+        'evidence', jsonb_build_object(
+            'doneTasks', (select count(*) from tasks t where t.workspace_id = g.workspace_id and t.goal_id = g.id and t.status = 'done' and (t.project_id is null or can_access_project(g.workspace_id, t.project_id, ${uid_param}::uuid))),
+            'projectDone', (select count(*) from tasks t join projects p on p.id = t.project_id where p.goal_id = g.id and t.status = 'done' and can_access_project(g.workspace_id, p.id, ${uid_param}::uuid)),
+            'projectTotal', (select count(*) from tasks t join projects p on p.id = t.project_id where p.goal_id = g.id and t.status <> 'cancelled' and can_access_project(g.workspace_id, p.id, ${uid_param}::uuid)),
+            'focusMinutes', 0,
+            'doneTaskTitles', coalesce((select jsonb_agg(t.title) from (select title from tasks where workspace_id = g.workspace_id and goal_id = g.id and status = 'done' and (project_id is null or can_access_project(g.workspace_id, project_id, ${uid_param}::uuid)) order by completed_at desc limit 5) t), '[]'::jsonb)
+        )
+    )"
+}
+
+pub fn handle_goals_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let st: Option<str> = query_param(query, "status")
+    let q: str = "select coalesce(jsonb_agg(${goal_json_sql("$3")} order by g.position, g.created_at), '[]'::jsonb)::text as j from goals g where g.workspace_id = $1::uuid and ($2::text is null or g.status = $2)"
+    let j: str = db_json_one(q, [sql.text(ws.id), sql_opt_text(st), sql.text(ws.user_id)]) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_goals_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    if title.is_empty() { return err_resp(422u16, "invalid", "목표 제목을 써 주세요") }
+    let gid: str = db_str_opt(
+        "insert into goals (workspace_id, title, statement, status, due_on, measure, unit, target_value, current_value, position)
+         values ($1::uuid, $2, coalesce($3, ''), coalesce($4, 'active'), $5::date, coalesce($6, ''), coalesce($7, ''), nullif($8, 'null')::double precision, nullif($9, 'null')::double precision,
+                 (select coalesce(max(position), -1) + 1 from goals where workspace_id = $1::uuid))
+         returning id::text as v",
+        [
+            sql.text(ws.id), sql.text(title), sql_opt_text(j_str(body, "statement")), sql_opt_text(j_str(body, "status")),
+            sql_opt_text(j_str(body, "dueOn")), sql_opt_text(j_str(body, "measure")), sql_opt_text(j_str(body, "unit")),
+            sql_opt_text(j_raw(body, "targetValue")), sql_opt_text(j_raw(body, "currentValue")),
+        ],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    for rid in j_str_list(body, "roleIds") {
+        let _ = sql.exec("insert into goal_roles (workspace_id, goal_id, role_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(gid), sql.text(rid)]) catch { _ => 0i64 }
+    }
+    for vid in j_str_list(body, "valueIds") {
+        let _ = sql.exec("insert into goal_values (workspace_id, goal_id, value_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(gid), sql.text(vid)]) catch { _ => 0i64 }
+    }
+    let j: str = db_json_one("select ${goal_json_sql("$2")}::text as j from goals g where g.id = $1::uuid", [sql.text(gid), sql.text(ws.user_id)]) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_goals_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let _ = sql.exec(
+        "update goals set
+            title = coalesce(nullif(trim($3), ''), title),
+            statement = coalesce($4, statement),
+            status = coalesce($5, status),
+            due_on = case when $6 then $7::date else due_on end,
+            measure = coalesce($8, measure),
+            unit = coalesce($9, unit),
+            target_value = case when $10 then nullif($11, 'null')::double precision else target_value end,
+            current_value = case when $12 then nullif($13, 'null')::double precision else current_value end,
+            updated_at = now(), version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid",
+        [
+            sql.text(ws.id), sql.text(id),
+            sql_opt_text(j_str(body, "title")), sql_opt_text(j_str(body, "statement")), sql_opt_text(j_str(body, "status")),
+            sql.bool(j_has(body, "dueOn")), sql_opt_text(j_str(body, "dueOn")),
+            sql_opt_text(j_str(body, "measure")), sql_opt_text(j_str(body, "unit")),
+            sql.bool(j_has(body, "targetValue")), sql_opt_text(j_raw(body, "targetValue")),
+            sql.bool(j_has(body, "currentValue")), sql_opt_text(j_raw(body, "currentValue")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    if j_has(body, "roleIds") {
+        let _ = sql.exec("delete from goal_roles where workspace_id = $1::uuid and goal_id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { _ => 0i64 }
+        for rid in j_str_list(body, "roleIds") {
+            let _ = sql.exec("insert into goal_roles (workspace_id, goal_id, role_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(id), sql.text(rid)]) catch { _ => 0i64 }
+        }
+    }
+    if j_has(body, "valueIds") {
+        let _ = sql.exec("delete from goal_values where workspace_id = $1::uuid and goal_id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { _ => 0i64 }
+        for vid in j_str_list(body, "valueIds") {
+            let _ = sql.exec("insert into goal_values (workspace_id, goal_id, value_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(id), sql.text(vid)]) catch { _ => 0i64 }
+        }
+    }
+    let j_opt: Option<str> = db_json_opt("select ${goal_json_sql("$3")}::text as j from goals g where g.workspace_id = $1::uuid and g.id = $2::uuid", [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)]) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_goals_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from goals where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_goal_step_create(req: http.Request, slug: str, goal_id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    if title.is_empty() { return err_resp(422u16, "invalid", "단계 제목을 써 주세요") }
+    let j: str = db_json_one(
+        "insert into goal_steps (workspace_id, goal_id, title, due_on, position)
+         values ($1::uuid, $2::uuid, $3, $4::date, (select coalesce(max(position), -1) + 1 from goal_steps where goal_id = $2::uuid))
+         returning jsonb_build_object('id', id, 'title', title, 'dueOn', due_on, 'taskId', task_id, 'projectId', project_id, 'eventId', event_id, 'doneAt', done_at, 'position', position, 'version', version, 'link', null)::text as j",
+        [sql.text(ws.id), sql.text(goal_id), sql.text(title), sql_opt_text(j_str(body, "dueOn"))],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_goal_step_patch(req: http.Request, slug: str, step_id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let done_opt: Option<bool> = j_bool(body, "done")
+    let j_opt: Option<str> = db_json_opt(
+        "update goal_steps set
+            title = coalesce(nullif(trim($3), ''), title),
+            due_on = case when $4 then $5::date else due_on end,
+            done_at = case when $6 is true then coalesce(done_at, now()) when $6 is false then null else done_at end,
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'title', title, 'dueOn', due_on, 'taskId', task_id, 'projectId', project_id, 'eventId', event_id, 'doneAt', done_at, 'position', position, 'version', version, 'link', null)::text as j",
+        [sql.text(ws.id), sql.text(step_id), sql_opt_text(j_str(body, "title")), sql.bool(j_has(body, "dueOn")), sql_opt_text(j_str(body, "dueOn")), sql_opt_bool(done_opt)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_goal_step_delete(req: http.Request, slug: str, step_id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from goal_steps where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(step_id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_goal_step_reflect(req: http.Request, slug: str, step_id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let where_to: str = j_str(body, "to") ?? "major"
+    let title: str = db_str_opt("select title as v from goal_steps where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(step_id)]) catch { e => return db_err_resp(e) } ?? ""
+    if title.is_empty() { return err_resp(404u16, "not_found", "not found") }
+    let goal_id: Option<str> = db_str_opt("select goal_id::text as v from goal_steps where id = $1::uuid", [sql.text(step_id)]) catch { _ => .None }
+    let planned_on: Option<str> = j_str(body, "plannedOn")
+    let proj_id: Option<str> = j_str(body, "projectId")
+    if where_to == "event" {
+        let starts: str = j_str(body, "startsAt") ?? ""
+        let ends: str = j_str(body, "endsAt") ?? ""
+        let eid: str = db_str_opt(
+            "insert into events (workspace_id, kind, title, starts_at, ends_at, role_id)
+             values ($1::uuid, 'appointment', $2, coalesce(nullif($3, '')::timestamptz, now()), coalesce(nullif($4, '')::timestamptz, now() + interval '1 hour'), $5::uuid)
+             returning id::text as v",
+            [sql.text(ws.id), sql.text(title), sql.text(starts), sql.text(ends), sql_opt_text(j_str(body, "roleId"))],
+        ) catch { e => return db_err_resp(e) } ?? ""
+        let _ = sql.exec("update goal_steps set event_id = $2::uuid, version = version + 1 where id = $1::uuid", [sql.text(step_id), sql.text(eid)]) catch { _ => 0i64 }
+        return json_resp(200u16, "{\"eventId\":${std.json.encode(eid)}}")
+    }
+    if proj_id is .Some(pid) {
+        if ensure_project_access(ws, pid) is .Err(r) { return r }
+    }
+    let is_major: bool = where_to == "major"
+    let tid: str = db_str_opt(
+        "with num as (
+            update projects set next_number = next_number + 1 where id = $2::uuid and workspace_id = $1::uuid returning next_number - 1 as n
+         )
+         insert into tasks (workspace_id, project_id, number, stage_id, title, status, planned_on, major, goal_id, created_by)
+         values (
+            $1::uuid, $2::uuid, (select n from num),
+            (select s.id from project_stages s where s.project_id = $2::uuid and not s.counts_as_done order by s.position limit 1),
+            $3, 'open', $4::date, $5, $6::uuid, $7::uuid
+         ) returning id::text as v",
+        [sql.text(ws.id), sql_opt_text(proj_id), sql.text(title), sql_opt_text(planned_on), sql.bool(is_major), sql_opt_text(goal_id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    let _ = sql.exec("update goal_steps set task_id = $2::uuid, project_id = coalesce($3::uuid, project_id), version = version + 1 where id = $1::uuid", [sql.text(step_id), sql.text(tid), sql_opt_text(proj_id)]) catch { _ => 0i64 }
+    json_resp(200u16, "{\"taskId\":${std.json.encode(tid)}}")
+}
+
+// ---------- 주간 계획 (compass) ----------
+
+pub fn handle_compass_get(req: http.Request, slug: str, week: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "with cw as (
+            select saw_physical, saw_social, saw_mental, saw_spiritual, saw_done, reflection, version
+            from compass_weeks where workspace_id = $1::uuid and week_start = $2::date
+         )
+         select jsonb_build_object(
+            'weekStart', $2::date,
+            'sawPhysical', coalesce((select saw_physical from cw), ''),
+            'sawSocial', coalesce((select saw_social from cw), ''),
+            'sawMental', coalesce((select saw_mental from cw), ''),
+            'sawSpiritual', coalesce((select saw_spiritual from cw), ''),
+            'sawDone', coalesce((select to_jsonb(saw_done) from cw), '[false,false,false,false]'::jsonb),
+            'reflection', coalesce((select reflection from cw), ''),
+            'version', coalesce((select version from cw), 0),
+            'goals', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'id', id, 'weekStart', week_start, 'roleId', role_id, 'goalId', goal_id, 'projectId', project_id,
+                    'title', title, 'day', day, 'done', done, 'position', position, 'version', version
+                ) order by position, created_at)
+                from compass_goals where workspace_id = $1::uuid and week_start = $2::date
+            ), '[]'::jsonb),
+            'lastWeek', jsonb_build_object(
+                'plannedHours', coalesce((select round(sum(extract(epoch from (ends_at - starts_at)) / 3600.0)::numeric, 1)::float8 from events where workspace_id = $1::uuid and hidden_at is null and starts_at >= ($2::date - 7) and starts_at < $2::date), 0),
+                'focusMinutes', coalesce((select sum(extract(epoch from (ended_at - started_at)) / 60.0)::int from activity_entries where workspace_id = $1::uuid and category = 'focus' and started_at >= ($2::date - 7) and started_at < $2::date), 0),
+                'doneTasks', (select count(*) from tasks where workspace_id = $1::uuid and planned_on >= ($2::date - 7) and planned_on < $2::date and status = 'done' and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))),
+                'totalTasks', (select count(*) from tasks where workspace_id = $1::uuid and planned_on >= ($2::date - 7) and planned_on < $2::date and status <> 'cancelled' and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))),
+                'carried', (select count(*) from tasks where workspace_id = $1::uuid and planned_on >= ($2::date - 7) and planned_on < $2::date and status in ('open','in_progress','deferred') and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))),
+                'unfinishedTitles', coalesce((select jsonb_agg(title) from (select title from tasks where workspace_id = $1::uuid and planned_on >= ($2::date - 7) and planned_on < $2::date and status in ('open','in_progress') and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid)) limit 5) u), '[]'::jsonb),
+                'activeProjectCount', (select count(*) from projects where workspace_id = $1::uuid and kind = 'project' and archived_at is null and status = 'active' and can_access_project($1::uuid, id, $3::uuid))
+            )
+         )::text as j",
+        [sql.text(ws.id), sql.text(week), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_compass_put(req: http.Request, slug: str, week: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let _ = sql.exec(
+        "insert into compass_weeks (workspace_id, week_start, saw_physical, saw_social, saw_mental, saw_spiritual, reflection, version)
+         values ($1::uuid, $2::date, coalesce($3, ''), coalesce($4, ''), coalesce($5, ''), coalesce($6, ''), coalesce($7, ''), 1)
+         on conflict (workspace_id, week_start) do update set
+            saw_physical = coalesce($3, compass_weeks.saw_physical),
+            saw_social = coalesce($4, compass_weeks.saw_social),
+            saw_mental = coalesce($5, compass_weeks.saw_mental),
+            saw_spiritual = coalesce($6, compass_weeks.saw_spiritual),
+            reflection = coalesce($7, compass_weeks.reflection),
+            version = compass_weeks.version + 1",
+        [
+            sql.text(ws.id), sql.text(week),
+            sql_opt_text(j_str(body, "sawPhysical")), sql_opt_text(j_str(body, "sawSocial")),
+            sql_opt_text(j_str(body, "sawMental")), sql_opt_text(j_str(body, "sawSpiritual")),
+            sql_opt_text(j_str(body, "reflection")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    if j_raw(body, "sawDone") is .Some(sd) {
+        let _ = sql.exec(
+            "update compass_weeks set saw_done = array(select (x)::boolean from jsonb_array_elements_text($3::jsonb) x) where workspace_id = $1::uuid and week_start = $2::date",
+            [sql.text(ws.id), sql.text(week), sql.text(sd)],
+        ) catch { _ => 0i64 }
+    }
+    handle_compass_get(req, slug, week)
+}
+
+pub fn handle_compass_goal_create(req: http.Request, slug: str, week: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    if title.is_empty() { return err_resp(422u16, "invalid", "주간 목표 제목을 써 주세요") }
+    let pid_opt: Option<str> = j_str(body, "projectId")
+    if pid_opt is .Some(pid) {
+        if !pid.trim().is_empty() {
+            if ensure_project_access(ws, pid) is .Err(r) { return r }
+        }
+    }
+    let j: str = db_json_one(
+        "insert into compass_goals (workspace_id, week_start, role_id, goal_id, project_id, title, day, position)
+         values ($1::uuid, $2::date, $3::uuid, $4::uuid, $5::uuid, $6, $7::smallint,
+                 (select coalesce(max(position), -1) + 1 from compass_goals where workspace_id = $1::uuid and week_start = $2::date))
+         returning jsonb_build_object('id', id, 'weekStart', week_start, 'roleId', role_id, 'goalId', goal_id, 'projectId', project_id, 'title', title, 'day', day, 'done', done, 'position', position, 'version', version)::text as j",
+        [
+            sql.text(ws.id), sql.text(week),
+            sql_opt_text(j_str(body, "roleId")), sql_opt_text(j_str(body, "goalId")), sql_opt_text(j_str(body, "projectId")),
+            sql.text(title), sql_opt_int(j_int(body, "day")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_compass_goal_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update compass_goals set
+            title = coalesce(nullif(trim($3), ''), title),
+            day = case when $4 then $5::smallint else day end,
+            done = coalesce($6, done),
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'weekStart', week_start, 'roleId', role_id, 'goalId', goal_id, 'projectId', project_id, 'title', title, 'day', day, 'done', done, 'position', position, 'version', version)::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "title")), sql.bool(j_has(body, "day")), sql_opt_int(j_int(body, "day")), sql_opt_bool(j_bool(body, "done"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_compass_goal_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from compass_goals where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_compass_review(req: http.Request, slug: str, week: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'roles', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'roleId', r.id,
+                    'goals', coalesce((select jsonb_agg(jsonb_build_object('id', cg.id, 'roleId', cg.role_id, 'goalId', cg.goal_id, 'title', cg.title, 'day', cg.day, 'done', cg.done, 'position', cg.position, 'version', cg.version))
+                                       from compass_goals cg where cg.workspace_id = $1::uuid and cg.week_start = $2::date and cg.role_id = r.id), '[]'::jsonb),
+                    'plannedHours', coalesce((select round(sum(extract(epoch from (e.ends_at - e.starts_at)) / 3600.0)::numeric, 1)::float8 from events e where e.workspace_id = $1::uuid and e.role_id = r.id and e.hidden_at is null and e.starts_at >= $2::date and e.starts_at < ($2::date + 7)), 0),
+                    'focusMinutes', coalesce((select sum(extract(epoch from (a.ended_at - a.started_at)) / 60.0)::int from activity_entries a where a.workspace_id = $1::uuid and a.role_id = r.id and a.category = 'focus' and a.started_at >= $2::date and a.started_at < ($2::date + 7)), 0),
+                    'doneTasks', (select count(*) from tasks t where t.workspace_id = $1::uuid and t.role_id = r.id and t.planned_on >= $2::date and t.planned_on < ($2::date + 7) and t.status = 'done'),
+                    'totalTasks', (select count(*) from tasks t where t.workspace_id = $1::uuid and t.role_id = r.id and t.planned_on >= $2::date and t.planned_on < ($2::date + 7) and t.status <> 'cancelled')
+                ) order by r.position)
+                from life_roles r where r.workspace_id = $1::uuid and not r.archived
+            ), '[]'::jsonb)
+         )::text as j",
+        [sql.text(ws.id), sql.text(week)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_compass_copy_last(req: http.Request, slug: str, week: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec(
+        "insert into compass_weeks (workspace_id, week_start, saw_physical, saw_social, saw_mental, saw_spiritual, version)
+         select $1::uuid, $2::date, saw_physical, saw_social, saw_mental, saw_spiritual, 1
+         from compass_weeks where workspace_id = $1::uuid and week_start = ($2::date - 7)
+         on conflict (workspace_id, week_start) do update set
+            saw_physical = excluded.saw_physical, saw_social = excluded.saw_social,
+            saw_mental = excluded.saw_mental, saw_spiritual = excluded.saw_spiritual,
+            version = compass_weeks.version + 1",
+        [sql.text(ws.id), sql.text(week)],
+    ) catch { e => return db_err_resp(e) }
+    handle_compass_get(req, slug, week)
+}
+
+pub fn handle_compass_carry(req: http.Request, slug: str, week: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let count: i64 = 0i64
+    for gid in j_str_list(body, "goalIds") {
+        let n: i64 = sql.exec(
+            "insert into compass_goals (workspace_id, week_start, role_id, goal_id, project_id, title, position)
+             select workspace_id, ($2::date + 7), role_id, goal_id, project_id, title, position
+             from compass_goals where workspace_id = $1::uuid and id = $3::uuid",
+            [sql.text(ws.id), sql.text(week), sql.text(gid)],
+        ) catch { _ => 0i64 }
+        count += n
+    }
+    json_resp(200u16, "{\"carried\":${count}}")
+}
+
+// ---------- 일정 (events) ----------
+
+pub fn handle_events_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let from_d: Option<str> = query_param(query, "from")
+    let to_d: Option<str> = query_param(query, "to")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'kind', kind, 'title', title, 'startsAt', starts_at, 'endsAt', ends_at,
+            'roleId', role_id, 'taskId', task_id, 'location', location, 'note', note,
+            'allDay', all_day, 'recurrence', recurrence, 'recurrenceUntil', recurrence_until,
+            'alarmMinutes', alarm_minutes, 'version', version
+         ) order by starts_at), '[]'::jsonb)::text as j
+         from events where workspace_id = $1::uuid and hidden_at is null
+           and ($2::text is null or ends_at > case when position('T' in $2) > 0 then $2::timestamptz else (($2::date)::timestamp at time zone 'Asia/Seoul') end)
+           and ($3::text is null or starts_at < case when position('T' in $3) > 0 then $3::timestamptz else ((($3::date + 1)::timestamp) at time zone 'Asia/Seoul') end)",
+        [sql.text(ws.id), sql_opt_text(from_d), sql_opt_text(to_d)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_events_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    let starts: str = j_str(body, "startsAt") ?? ""
+    let ends: str = j_str(body, "endsAt") ?? ""
+    if title.is_empty() || starts.is_empty() || ends.is_empty() {
+        return err_resp(422u16, "invalid", "일정 제목과 시작·끝 시각을 입력해 주세요")
+    }
+    if j_str(body, "taskId") is .Some(tid) {
+        if !tid.trim().is_empty() {
+            if ensure_task_access(ws, tid) is .Err(r) { return r }
+        }
+    }
+    let j: str = db_json_one(
+        "insert into events (workspace_id, kind, title, starts_at, ends_at, role_id, task_id, location, note, all_day, recurrence, recurrence_until, alarm_minutes)
+         values ($1::uuid, coalesce($2, 'appointment'), $3, $4::timestamptz, $5::timestamptz, $6::uuid, $7::uuid, coalesce($8, ''), coalesce($9, ''), coalesce($10, false), $11, $12::date, $13::int)
+         returning jsonb_build_object(
+            'id', id, 'kind', kind, 'title', title, 'startsAt', starts_at, 'endsAt', ends_at,
+            'roleId', role_id, 'taskId', task_id, 'location', location, 'note', note,
+            'allDay', all_day, 'recurrence', recurrence, 'recurrenceUntil', recurrence_until,
+            'alarmMinutes', alarm_minutes, 'version', version
+         )::text as j",
+        [
+            sql.text(ws.id), sql_opt_text(j_str(body, "kind")), sql.text(title),
+            sql.text(starts), sql.text(ends),
+            sql_opt_text(j_str(body, "roleId")), sql_opt_text(j_str(body, "taskId")),
+            sql_opt_text(j_str(body, "location")), sql_opt_text(j_str(body, "note")),
+            sql_opt_bool(j_bool(body, "allDay")), sql_opt_text(j_str(body, "recurrence")),
+            sql_opt_text(j_str(body, "recurrenceUntil")), sql_opt_int(j_int(body, "alarmMinutes")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_events_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update events set
+            kind = coalesce($3, kind),
+            title = coalesce(nullif(trim($4), ''), title),
+            starts_at = coalesce($5::timestamptz, starts_at),
+            ends_at = coalesce($6::timestamptz, ends_at),
+            role_id = case when $7 then $8::uuid else role_id end,
+            location = coalesce($9, location),
+            note = coalesce($10, note),
+            all_day = coalesce($11, all_day),
+            recurrence = case when $12 then $13 else recurrence end,
+            recurrence_until = case when $14 then $15::date else recurrence_until end,
+            alarm_minutes = case when $16 then $17::int else alarm_minutes end,
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object(
+            'id', id, 'kind', kind, 'title', title, 'startsAt', starts_at, 'endsAt', ends_at,
+            'roleId', role_id, 'taskId', task_id, 'location', location, 'note', note,
+            'allDay', all_day, 'recurrence', recurrence, 'recurrenceUntil', recurrence_until,
+            'alarmMinutes', alarm_minutes, 'version', version
+         )::text as j",
+        [
+            sql.text(ws.id), sql.text(id),
+            sql_opt_text(j_str(body, "kind")), sql_opt_text(j_str(body, "title")),
+            sql_opt_text(j_str(body, "startsAt")), sql_opt_text(j_str(body, "endsAt")),
+            sql.bool(j_has(body, "roleId")), sql_opt_text(j_str(body, "roleId")),
+            sql_opt_text(j_str(body, "location")), sql_opt_text(j_str(body, "note")),
+            sql_opt_bool(j_bool(body, "allDay")),
+            sql.bool(j_has(body, "recurrence")), sql_opt_text(j_str(body, "recurrence")),
+            sql.bool(j_has(body, "recurrenceUntil")), sql_opt_text(j_str(body, "recurrenceUntil")),
+            sql.bool(j_has(body, "alarmMinutes")), sql_opt_int(j_int(body, "alarmMinutes")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_events_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from events where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+// ---------- Notes & Groups (records, record_groups) ----------
+
+pub fn handle_record_groups_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', g.id, 'name', g.name, 'position', g.position,
+            'count', (select count(*) from records r where r.group_id = g.id)
+         ) order by g.position, g.name), '[]'::jsonb)::text as j
+         from record_groups g where g.workspace_id = $1::uuid",
+        [sql.text(ws.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_record_groups_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    if name.is_empty() { return err_resp(422u16, "invalid", "묶음 이름을 써 주세요") }
+    let j: str = db_json_one(
+        "insert into record_groups (workspace_id, name, position)
+         values ($1::uuid, $2, (select coalesce(max(position), -1) + 1 from record_groups where workspace_id = $1::uuid))
+         returning jsonb_build_object('id', id, 'name', name, 'position', position, 'count', 0)::text as j",
+        [sql.text(ws.id), sql.text(name)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_record_groups_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update record_groups set name = coalesce(nullif(trim($3), ''), name)
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'name', name, 'position', position, 'count', (select count(*) from records where group_id = record_groups.id))::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "name"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_record_groups_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from record_groups where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_records_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let from_d: Option<str> = query_param(query, "from")
+    let to_d: Option<str> = query_param(query, "to")
+    let on_d: Option<str> = query_param(query, "on")
+    let group_id: Option<str> = query_param(query, "groupId")
+    let source_q: Option<str> = query_param(query, "source")
+    let open_only: bool = query_bool(query, "open")
+    let q_str: Option<str> = query_param(query, "q")
+    let q_pat: Option<str> = if q_str is .Some(raw_q) {
+        let trimmed_q: str = raw_q.trim().clone()
+        if trimmed_q.is_empty() { .None } else { .Some("%${escape_ilike(trimmed_q)}%") }
+    } else { .None }
+    let lim: i64 = if q_pat.is_some() { 50i64 } else { 200i64 }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', r.id, 'groupId', r.group_id, 'recordedOn', r.recorded_on, 'title', r.title, 'body', r.body,
+            'source', r.source, 'createdAt', r.created_at, 'nextCheckOn', r.next_check_on, 'resolvedAt', r.resolved_at,
+            'location', r.location, 'attachments', r.attachments, 'version', r.version
+         ) order by r.recorded_on desc, r.created_at desc), '[]'::jsonb)::text as j
+         from (
+            select * from records where workspace_id = $1::uuid
+              and ($2::date is null or recorded_on >= $2::date)
+              and ($3::date is null or recorded_on <= $3::date)
+              and ($4::uuid is null or group_id = $4::uuid)
+              and ($5::text is null or title ilike $5 escape '\\' or body ilike $5 escape '\\')
+              and ($6::date is null or recorded_on = $6::date or next_check_on = $6::date)
+              and ($7::text is null or source = $7)
+              and (not $8 or (next_check_on is not null and resolved_at is null))
+            order by recorded_on desc, created_at desc
+            limit $9::int
+         ) r",
+        [sql.text(ws.id), sql_opt_text(from_d), sql_opt_text(to_d), sql_opt_text(group_id), sql_opt_text(q_pat), sql_opt_text(on_d), sql_opt_text(source_q), sql.bool(open_only), sql.int(lim)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_records_summary(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'total', count(*),
+            'voice', count(*) filter (where source = 'voice'),
+            'open', count(*) filter (where next_check_on is not null and resolved_at is null)
+         )::text as j from records where workspace_id = $1::uuid",
+        [sql.text(ws.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_records_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j: str = db_json_one(
+        "insert into records (workspace_id, group_id, recorded_on, title, body, source, next_check_on, location, attachments)
+         values ($1::uuid, $2::uuid, coalesce($3::date, (now() at time zone 'Asia/Seoul')::date), coalesce($4, ''), coalesce($5, ''), coalesce($6, 'manual'), $7::date, coalesce($8, ''), coalesce($9::jsonb, '[]'::jsonb))
+         returning jsonb_build_object(
+            'id', id, 'groupId', group_id, 'recordedOn', recorded_on, 'title', title, 'body', body,
+            'source', source, 'createdAt', created_at, 'nextCheckOn', next_check_on, 'resolvedAt', resolved_at,
+            'location', location, 'attachments', attachments, 'version', version
+         )::text as j",
+        [
+            sql.text(ws.id), sql_opt_text(j_str(body, "groupId")), sql_opt_text(j_str(body, "recordedOn")),
+            sql_opt_text(j_str(body, "title")), sql_opt_text(j_str(body, "body")),
+            sql_opt_text(j_str(body, "source")), sql_opt_text(j_str(body, "nextCheckOn")),
+            sql_opt_text(j_str(body, "location")), sql_opt_text(j_raw(body, "attachments")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_records_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let resolved_opt: Option<bool> = j_bool(body, "resolved")
+    let j_opt: Option<str> = db_json_opt(
+        "update records set
+            group_id = case when $3 then $4::uuid else group_id end,
+            recorded_on = coalesce($5::date, recorded_on),
+            title = coalesce($6, title),
+            body = coalesce($7, body),
+            next_check_on = case when $8 then $9::date else next_check_on end,
+            resolved_at = case when $10 is true then coalesce(resolved_at, now()) when $10 is false then null else resolved_at end,
+            location = coalesce($11, location),
+            attachments = coalesce($12::jsonb, attachments),
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object(
+            'id', id, 'groupId', group_id, 'recordedOn', recorded_on, 'title', title, 'body', body,
+            'source', source, 'createdAt', created_at, 'nextCheckOn', next_check_on, 'resolvedAt', resolved_at,
+            'location', location, 'attachments', attachments, 'version', version
+         )::text as j",
+        [
+            sql.text(ws.id), sql.text(id),
+            sql.bool(j_has(body, "groupId")), sql_opt_text(j_str(body, "groupId")),
+            sql_opt_text(j_str(body, "recordedOn")), sql_opt_text(j_str(body, "title")),
+            sql_opt_text(j_str(body, "body")), sql.bool(j_has(body, "nextCheckOn")), sql_opt_text(j_str(body, "nextCheckOn")),
+            sql_opt_bool(resolved_opt), sql_opt_text(j_str(body, "location")), sql_opt_text(j_raw(body, "attachments")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_records_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from records where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+// ---------- 미결함 (inbox_items) ----------
+
+pub fn handle_inbox_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let state_q: Option<str> = query_param(query, "state")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'body', body, 'state', state, 'nextCheckOn', next_check_on,
+            'resolvedKind', resolved_kind, 'resolvedId', resolved_id, 'createdAt', created_at, 'version', version
+         ) order by created_at desc), '[]'::jsonb)::text as j
+         from inbox_items where workspace_id = $1::uuid
+           and ($2::text is null or state = $2)",
+        [sql.text(ws.id), sql_opt_text(state_q)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_inbox_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let text_body: str = (j_str(body, "body") ?? "").trim().clone()
+    if text_body.is_empty() { return err_resp(422u16, "invalid", "내용을 써 주세요") }
+    let j: str = db_json_one(
+        "insert into inbox_items (workspace_id, body, state) values ($1::uuid, $2, 'untriaged')
+         returning jsonb_build_object('id', id, 'body', body, 'state', state, 'nextCheckOn', next_check_on, 'resolvedKind', resolved_kind, 'resolvedId', resolved_id, 'createdAt', created_at, 'version', version)::text as j",
+        [sql.text(ws.id), sql.text(text_body)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_inbox_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update inbox_items set
+            body = coalesce(nullif(trim($3), ''), body),
+            state = coalesce($4, state),
+            next_check_on = case when $5 then $6::date else next_check_on end,
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'body', body, 'state', state, 'nextCheckOn', next_check_on, 'resolvedKind', resolved_kind, 'resolvedId', resolved_id, 'createdAt', created_at, 'version', version)::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "body")), sql_opt_text(j_str(body, "state")), sql.bool(j_has(body, "nextCheckOn")), sql_opt_text(j_str(body, "nextCheckOn"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_inbox_convert(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let raw_text: str = db_str_opt("select body as v from inbox_items where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) } ?? ""
+    if raw_text.is_empty() { return err_resp(404u16, "not_found", "not found") }
+    let kind: str = j_str(body, "to") ?? (j_str(body, "kind") ?? "task")
+    let title: str = j_str(body, "title") ?? raw_text
+    let created_id: str = if kind == "record" {
+        db_str_opt(
+            "insert into records (workspace_id, group_id, recorded_on, title, body, source)
+             values ($1::uuid, $2::uuid, coalesce($3::date, (now() at time zone 'Asia/Seoul')::date), $4, $5, 'inbox') returning id::text as v",
+            [sql.text(ws.id), sql_opt_text(j_str(body, "groupId")), sql_opt_text(j_str(body, "recordedOn")), sql.text(title), sql.text(raw_text)],
+        ) catch { e => return db_err_resp(e) } ?? ""
+    } else if kind == "event" {
+        db_str_opt(
+            "insert into events (workspace_id, kind, title, starts_at, ends_at, role_id)
+             values ($1::uuid, 'appointment', $2, coalesce($3::timestamptz, now()), coalesce($4::timestamptz, now() + interval '1 hour'), $5::uuid) returning id::text as v",
+            [sql.text(ws.id), sql.text(title), sql_opt_text(j_str(body, "startsAt")), sql_opt_text(j_str(body, "endsAt")), sql_opt_text(j_str(body, "roleId"))],
+        ) catch { e => return db_err_resp(e) } ?? ""
+    } else {
+        let proj_id: Option<str> = j_str(body, "projectId")
+        if proj_id is .Some(pid) {
+            if ensure_project_access(ws, pid) is .Err(r) { return r }
+        }
+        db_str_opt(
+            "with num as (
+                update projects set next_number = next_number + 1 where id = $2::uuid and workspace_id = $1::uuid returning next_number - 1 as n
+             )
+             insert into tasks (workspace_id, project_id, number, stage_id, title, status, planned_on, role_id, major, created_by)
+             values (
+                $1::uuid, $2::uuid, (select n from num),
+                (select s.id from project_stages s where s.project_id = $2::uuid and not s.counts_as_done order by s.position limit 1),
+                $3, 'open', $4::date, $5::uuid, coalesce($6, false), $7::uuid
+             ) returning id::text as v",
+            [sql.text(ws.id), sql_opt_text(proj_id), sql.text(title), sql_opt_text(j_str(body, "plannedOn")), sql_opt_text(j_str(body, "roleId")), sql_opt_bool(j_bool(body, "major")), sql.text(ws.user_id)],
+        ) catch { e => return db_err_resp(e) } ?? ""
+    }
+    let item_j: str = db_json_one(
+        "update inbox_items set state = 'resolved', resolved_kind = $3, resolved_id = $4::uuid, version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'body', body, 'state', state, 'nextCheckOn', next_check_on, 'resolvedKind', resolved_kind, 'resolvedId', resolved_id, 'createdAt', created_at, 'version', version)::text as j",
+        [sql.text(ws.id), sql.text(id), sql.text(kind), sql.text(created_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, "{\"item\":${item_j},\"created\":{\"id\":${std.json.encode(created_id)}}}")
+}
+
+// ---------- 실제 활동 기록 (activity_entries, DAY 타임박스 호환) ----------
+
+pub fn handle_activity_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let from_d: Option<str> = query_param(query, "from")
+    let to_d: Option<str> = query_param(query, "to")
+    let attr_q: Option<str> = query_param(query, "attribution")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'startedAt', started_at, 'endedAt', ended_at, 'app', app, 'detail', detail,
+            'category', category, 'sourceCategory', source_category, 'roleId', role_id,
+            'projectId', project_id, 'taskId', task_id, 'attribution', attribution, 'source', source, 'version', version
+         ) order by started_at), '[]'::jsonb)::text as j
+         from activity_entries where workspace_id = $1::uuid
+           and (project_id is null or can_access_project($1::uuid, project_id, $5::uuid))
+           and ($2::text is null or ended_at > case when position('T' in $2) > 0 then $2::timestamptz else (($2::date)::timestamp at time zone 'Asia/Seoul') end)
+           and ($3::text is null or started_at < case when position('T' in $3) > 0 then $3::timestamptz else ((($3::date + 1)::timestamp) at time zone 'Asia/Seoul') end)
+           and ($4::text is null or attribution = $4)",
+        [sql.text(ws.id), sql_opt_text(from_d), sql_opt_text(to_d), sql_opt_text(attr_q), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_activity_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    if j_str(body, "projectId") is .Some(pid) {
+        if !pid.trim().is_empty() {
+            if ensure_project_access(ws, pid) is .Err(r) { return r }
+        }
+    }
+    if j_str(body, "taskId") is .Some(tid) {
+        if !tid.trim().is_empty() {
+            if ensure_task_access(ws, tid) is .Err(r) { return r }
+        }
+    }
+    let j: str = db_json_one(
+        "insert into activity_entries (workspace_id, started_at, ended_at, app, detail, category, source_category, role_id, project_id, task_id, attribution, source)
+         values ($1::uuid, $2::timestamptz, $3::timestamptz, coalesce($4, '직접 기록'), coalesce($5, ''), coalesce($6, 'focus'), coalesce($6, 'focus'), $7::uuid, $8::uuid, $9::uuid, 'confirmed', 'manual')
+         returning jsonb_build_object(
+            'id', id, 'startedAt', started_at, 'endedAt', ended_at, 'app', app, 'detail', detail,
+            'category', category, 'sourceCategory', source_category, 'roleId', role_id,
+            'projectId', project_id, 'taskId', task_id, 'attribution', attribution, 'source', source, 'version', version
+         )::text as j",
+        [
+            sql.text(ws.id), sql.text(j_str(body, "startedAt") ?? ""), sql.text(j_str(body, "endedAt") ?? ""),
+            sql_opt_text(j_str(body, "app")), sql_opt_text(j_str(body, "detail")),
+            sql_opt_text(j_str(body, "category")), sql_opt_text(j_str(body, "roleId")),
+            sql_opt_text(j_str(body, "projectId")), sql_opt_text(j_str(body, "taskId")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_activity_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update activity_entries set
+            app = coalesce($3, app), detail = coalesce($4, detail), category = coalesce($5, category),
+            role_id = case when $6 then $7::uuid else role_id end,
+            attribution = coalesce($8, attribution), version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object(
+            'id', id, 'startedAt', started_at, 'endedAt', ended_at, 'app', app, 'detail', detail,
+            'category', category, 'sourceCategory', source_category, 'roleId', role_id,
+            'projectId', project_id, 'taskId', task_id, 'attribution', attribution, 'source', source, 'version', version
+         )::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "app")), sql_opt_text(j_str(body, "detail")), sql_opt_text(j_str(body, "category")), sql.bool(j_has(body, "roleId")), sql_opt_text(j_str(body, "roleId")), sql_opt_text(j_str(body, "attribution"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_activity_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let _ = sql.exec("delete from activity_entries where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_activity_cards(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let _ = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    json_resp(200u16, "[]")
+}
+
+pub fn handle_activity_rules_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'kind', kind, 'value', value, 'category', category,
+            'projectId', project_id, 'personal', personal, 'createdAt', created_at
+         ) order by created_at desc), '[]'::jsonb)::text as j
+         from activity_rules where workspace_id = $1::uuid",
+        [sql.text(ws.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_time_summary(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let unit_raw: str = query_param(query, "unit") ?? "week"
+    let unit: str = if unit_raw == "day" || unit_raw == "week" || unit_raw == "month" || unit_raw == "year" { unit_raw } else { "week" }
+    let date_opt: Option<str> = query_param(query, "date")
+    let j: str = db_json_one(
+        "with params as (
+            select $2::text as unit,
+                   coalesce($3::date, (now() at time zone 'Asia/Seoul')::date) as base_d
+         ), bounds as (
+            select unit,
+                   case unit
+                     when 'day' then base_d
+                     when 'week' then base_d - ((extract(dow from base_d)::int + 6) % 7)
+                     when 'month' then date_trunc('month', base_d)::date
+                     else date_trunc('year', base_d)::date
+                   end as from_d,
+                   case unit
+                     when 'day' then base_d
+                     when 'week' then base_d - ((extract(dow from base_d)::int + 6) % 7) + 6
+                     when 'month' then (date_trunc('month', base_d) + interval '1 month - 1 day')::date
+                     else (date_trunc('year', base_d) + interval '1 year - 1 day')::date
+                   end as to_d
+            from params
+         ), win as (
+            select unit, from_d, to_d,
+                   (from_d::timestamp at time zone 'Asia/Seoul') as from_ts,
+                   (((to_d + 1)::timestamp) at time zone 'Asia/Seoul') as to_ts
+            from bounds
+         ), acts as (
+            select a.*,
+                   greatest(0.0, extract(epoch from (least(a.ended_at, w.to_ts) - greatest(a.started_at, w.from_ts))) / 60.0) as mins,
+                   (greatest(a.started_at, w.from_ts) at time zone 'Asia/Seoul') as kst_start
+            from activity_entries a, win w
+            where a.workspace_id = $1::uuid
+              and a.ended_at > w.from_ts and a.started_at < w.to_ts
+         ), evs as (
+            select e.role_id,
+                   greatest(0.0, extract(epoch from (least(e.ends_at, w.to_ts) - greatest(e.starts_at, w.from_ts))) / 60.0) as mins
+            from events e, win w
+            where e.workspace_id = $1::uuid and e.hidden_at is null
+              and e.ends_at > w.from_ts and e.starts_at < w.to_ts
+         ), tot as (
+            select coalesce(round(sum(mins))::int, 0) as recorded_minutes,
+                   count(distinct kst_start::date)::int as active_days,
+                   coalesce(round(sum(mins) filter (where category = 'focus'))::int, 0) as focus_minutes,
+                   count(*) filter (where attribution = 'proposed')::int as pending_attribution
+            from acts
+         ), buckets as (
+            select case (select unit from win)
+                     when 'day' then to_char(kst_start, 'HH24')
+                     when 'year' then to_char(kst_start, 'YYYY-MM')
+                     else to_char(kst_start, 'YYYY-MM-DD')
+                   end as bkey,
+                   coalesce(round(sum(mins) filter (where category = 'focus'))::int, 0) as focus,
+                   coalesce(round(sum(mins) filter (where category = 'neutral'))::int, 0) as neutral,
+                   coalesce(round(sum(mins) filter (where category = 'distract'))::int, 0) as distract
+            from acts
+            group by 1 order by 1
+         ), role_agg as (
+            select r.id as role_id, r.name, r.color,
+                   coalesce((select round(sum(a.mins))::int from acts a where a.role_id = r.id and a.attribution = 'confirmed'), 0) as actual_minutes,
+                   coalesce((select round(sum(e.mins))::int from evs e where e.role_id = r.id), 0) as planned_minutes
+            from life_roles r
+            where r.workspace_id = $1::uuid and not r.archived
+         ), proj_agg as (
+            select p.id as project_id, p.key, p.name, p.role_id,
+                   coalesce(round(sum(a.mins))::int, 0) as actual_minutes
+            from acts a join projects p on p.id = a.project_id
+            where a.attribution = 'confirmed' and can_access_project($1::uuid, p.id, $4::uuid)
+            group by p.id, p.key, p.name, p.role_id
+            order by actual_minutes desc
+         ), app_agg as (
+            select app, max(category) as category, coalesce(round(sum(mins))::int, 0) as minutes
+            from acts group by app order by minutes desc limit 12
+         )
+         select jsonb_build_object(
+            'range', jsonb_build_object('unit', w.unit, 'from', w.from_d::text, 'to', w.to_d::text),
+            'totals', jsonb_build_object(
+                'recordedMinutes', t.recorded_minutes,
+                'activeDays', t.active_days,
+                'avgPerActiveDayMinutes', case when t.active_days > 0 then round(t.recorded_minutes::numeric / t.active_days)::int else 0 end,
+                'focusMinutes', t.focus_minutes,
+                'focusShare', case when t.recorded_minutes > 0 then (t.focus_minutes::float8 / t.recorded_minutes::float8) else 0.0 end,
+                'plannedMinutes', coalesce((select round(sum(mins))::int from evs), 0),
+                'plannedOverlapMinutes', least(t.recorded_minutes, coalesce((select round(sum(mins))::int from evs), 0)),
+                'pendingAttribution', t.pending_attribution
+            ),
+            'byBucket', coalesce((select jsonb_agg(jsonb_build_object('key', bkey, 'focus', focus, 'neutral', neutral, 'distract', distract) order by bkey) from buckets), '[]'::jsonb),
+            'byRole', coalesce((select jsonb_agg(jsonb_build_object('roleId', role_id, 'name', name, 'color', color, 'actualMinutes', actual_minutes, 'plannedMinutes', planned_minutes)) from role_agg where actual_minutes > 0 or planned_minutes > 0), '[]'::jsonb),
+            'byProject', coalesce((select jsonb_agg(jsonb_build_object('projectId', project_id, 'key', key, 'name', name, 'roleId', role_id, 'actualMinutes', actual_minutes)) from proj_agg where actual_minutes > 0), '[]'::jsonb),
+            'topApps', coalesce((select jsonb_agg(jsonb_build_object('app', app, 'category', category, 'minutes', minutes)) from app_agg where minutes > 0), '[]'::jsonb)
+         )::text as j
+         from win w, tot t",
+        [sql.text(ws.id), sql.text(unit), sql_opt_text(date_opt), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}

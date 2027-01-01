@@ -1,0 +1,53 @@
+services:
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-accord}
+      POSTGRES_DB: accord
+    volumes:
+      - accord_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d accord"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  migrate:
+    image: postgres:16-alpine
+    restart: "no"
+    depends_on:
+      db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-accord}@db:5432/accord
+    volumes:
+      - ./migrations:/accord/migrations:ro
+      - ./scripts/migrate.sh:/accord/scripts/migrate.sh:ro
+    entrypoint: ["/bin/bash", "/accord/scripts/migrate.sh"]
+
+  accord:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    ports:
+      - "${ACCORD_PORT:-8787}:8787"
+    environment:
+      DATABASE_URL: postgres://postgres:${POSTGRES_PASSWORD:-accord}@db:5432/accord
+      ACCORD_PORT: 8787
+      ACCORD_BIND_ANY: 1
+      ACCORD_WEB_DIR: /app/web/dist
+      ACCORD_ALLOW_SIGNUP: ${ACCORD_ALLOW_SIGNUP:-1}
+      # Defaults to 1 for local http://localhost:8787 quickstart; set to 0 behind HTTPS in production.
+      ACCORD_INSECURE_HTTP: ${ACCORD_INSECURE_HTTP:-1}
+      ACCORD_PUBLIC_URL: ${ACCORD_PUBLIC_URL:-}
+      ACCORD_DEV_LOGIN: ${ACCORD_DEV_LOGIN:-0}
+      ACCORD_VAULT_DIR: ${ACCORD_VAULT_DIR:-}
+
+volumes:
+  accord_pgdata:

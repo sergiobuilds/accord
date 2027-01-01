@@ -1,0 +1,30 @@
+layout: sequence
+
+user: "User (Accord Web)"
+ai: "External AI Agent (MCP / CLI Hook)"
+blood: "accord-server (Blood v0.0.30)"
+db: "PostgreSQL 16+ (Ledger + L1/L2/L3)"
+
+ai -> blood: "1. MCP accord_briefing (SessionStart)"
+blood -> db: "Read L1 (Core Context + Memory Briefing) + Active Ledger"
+db -> blood: "12,000-char Soft Budget L1 Briefing + Today Tasks"
+blood -> ai: "Inject L1 Prompt Context"
+
+ai -> blood: "2. POST /episodes or MCP accord_log_episode"
+blood -> db: "Append immutable L3 (30-Chronicle/YYYY-MM-DD.md) + agent_sessions"
+db -> blood: "L3 Entry Committed"
+
+ai -> blood: "3. External Agent Distills L3 -> MCP accord_propose_dream (or Bootstrap Paste)"
+blood -> db: "Insert dream_proposals (status=pending, validated ops_json)"
+db -> blood: "Proposal ID"
+
+user -> blood: "4. Open Approval Queue (Before/After Diff)"
+blood -> user: "Show Roles, Goals, Projects, Tasks, L2/L1 Diffs"
+user -> blood: "5. Approve Selected Ops (POST /dream-proposals/{id}/apply)"
+blood -> db: "BEGIN; SELECT ... FOR UPDATE; Apply Selected Ops + Save Before-Snapshot; COMMIT"
+db -> blood: "status=applied (appliedOpIds persisted)"
+blood -> user: "Updated Planner + Wiki + One-Click Revert Button"
+
+user -> blood: "6. (Optional) One-Click Revert (POST /dream-proposals/{id}/revert)"
+blood -> db: "BEGIN; SELECT ... FOR UPDATE; Restore Before-Snapshot (status=reverted); COMMIT"
+db -> blood: "Reverted Transactionally"

@@ -1,0 +1,55 @@
+direction: right
+
+title: Accord — System Architecture {
+  near: top-center
+  shape: text
+  style.font-size: 22
+  style.bold: true
+}
+
+user: "User (Web / Mobile)" {
+  shape: person
+}
+
+agents: "Coding & Chat AI" {
+  claude: "Claude Code / Codex"
+  chat: "ChatGPT / Claude / Gemini"
+  hook: "accord-hook.sh (CLI Hook)"
+  claude -> hook: "SessionStop / decision"
+}
+
+n8n: "n8n 3.7.9 (Optional Schedule Template)" {
+  flow: "accord-dreaming.n8n.json (+ External LLM Node)"
+  gate: "Human Approval Gate (OFF by default)"
+  flow -> gate: "External LLM Distillation Only"
+}
+
+accord: "Accord Native Server (3.2 MiB Blood v0.0.30 + crypto.awslc FFI)" {
+  web: "React 19 Web App (Meta Astryx Neutral, web/dist)" {
+    planner: "Human Harness Planner (Values/Principles/Roles/Goals/Weekly Focus/DAY·WEEK·MONTH)"
+    ledger_ui: "Shared Project Ledger (Board / List / Wiki / Activity)"
+    wiki_ui: "2-Pane + Collapsible Inspector Markdown Wiki (L1/L2/L3)"
+    dream_ui: "Approval Queue & 1-Min AI Bootstrap"
+  }
+
+  server: "accord-server (Blood v0.0.30 HTTP + MCP)" {
+    auth: "Auth & Scoped Tokens (Argon2id via crypto.awslc)"
+    planner_api: "Planner & Project Ledger API"
+    wiki_api: "L1/L2/L3 Wiki + Revisions + ZIP"
+    dream_api: "Episodes + Transactional Apply / Revert"
+    mcp: "MCP JSON-RPC 2.0 (/api/mcp, 9 Tools)"
+  }
+
+  db: "PostgreSQL 16+ (3 Migrations, 38 Tables)" {
+    shape: stored-data
+  }
+
+  web -> server: "REST JSON / Cookie"
+  server -> db: "sql.pg Pool"
+}
+
+user -> accord.web: "HTTPS (Reverse Proxy)"
+agents.claude -> accord.server.mcp: "Bearer acc_sync_ (MCP)"
+agents.hook -> accord.server.dream_api: "POST /episodes (L3 Append)"
+agents.chat -> accord.web.dream_ui: "Paste Extraction Output"
+n8n.flow -> accord.server.dream_api: "POST /dream-proposals (External LLM Distillation)"

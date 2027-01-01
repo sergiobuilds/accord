@@ -1,0 +1,697 @@
+namespace accord_blood
+
+// ---------- Team LLM Wiki, Knowledge Graph, ZIP Export, CLI Activity, MCP JSON-RPC 2.0, Search ----------
+
+pub fn vec_to_pg_array_json(items: [str]) -> str {
+    let parts: Vec<str> = []
+    for s in items {
+        parts.push(std.json.encode(s))
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+pub fn actor_display_name(user_id: str) -> str needs { sql.Db } {
+    db_str_opt("select display_name as v from users where id = $1::uuid", [sql.text(user_id)]) catch { _ => .None } ?? "사용자"
+}
+
+pub fn load_wiki_detail_json(ws: WsCtx, id: str) -> Result<str, http.Response> needs { sql.Db } {
+    if !is_uuid(id) { return .Err(err_resp(404u16, "not_found", "not found")) }
+    let j_opt: Option<str> = db_json_opt(
+        "with note as (
+            select id, workspace_id, project_id, para_level, layer, entity_kind, immutable, path, title, content, frontmatter,
+                   tags, links, edited_by_kind, edited_by_name, version, updated_at
+            from wiki_notes
+            where workspace_id = $1::uuid and id = $2::uuid and archived_at is null
+              and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))
+        )
+        select jsonb_build_object(
+            'id', n.id, 'workspaceId', n.workspace_id, 'projectId', n.project_id,
+            'paraLevel', n.para_level, 'layer', n.layer, 'entityKind', n.entity_kind, 'immutable', n.immutable,
+            'path', n.path, 'title', n.title,
+            'content', n.content, 'frontmatter', n.frontmatter,
+            'tags', to_jsonb(n.tags), 'links', to_jsonb(n.links),
+            'editedByKind', n.edited_by_kind, 'editedByName', n.edited_by_name,
+            'version', n.version, 'updatedAt', n.updated_at,
+            'backlinks', coalesce((
+                select jsonb_agg(jsonb_build_object('id', o.id, 'title', o.title, 'path', o.path, 'paraLevel', o.para_level) order by o.title)
+                from wiki_notes o
+                where o.workspace_id = $1::uuid and o.id <> n.id and o.archived_at is null
+                  and (o.project_id is null or can_access_project($1::uuid, o.project_id, $3::uuid))
+                  and exists(
+                      select 1 from unnest(o.links) lk
+                      where lower(trim(lk)) = lower(n.title)
+                         or lower(trim(lk)) = lower(regexp_replace(regexp_replace(n.path, '^.*/', ''), '\\.md$', ''))
+                  )
+            ), '[]'::jsonb),
+            'connectedTasks', coalesce((
+                select jsonb_agg(jsonb_build_object('id', t.id, 'title', t.title, 'status', t.status, 'dueOn', t.due_on) order by t.updated_at desc)
+                from (select id, title, status, due_on, updated_at from tasks where workspace_id = $1::uuid and project_id = n.project_id and n.project_id is not null and archived_at is null and parent_id is null order by updated_at desc limit 12) t
+            ), '[]'::jsonb),
+            'revisions', coalesce((
+                select jsonb_agg(jsonb_build_object('id', r.id, 'version', r.version, 'title', r.title, 'content', r.content, 'editedByKind', r.edited_by_kind, 'editedByName', r.edited_by_name, 'summary', r.summary, 'createdAt', r.created_at) order by r.version desc)
+                from (select * from wiki_revisions where note_id = n.id order by version desc limit 20) r
+            ), '[]'::jsonb)
+        )::text as j from note n",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    let .Some(j) = j_opt else { return .Err(err_resp(404u16, "not_found", "not found")) }
+    .Ok(j)
+}
+
+pub fn handle_wiki_notes_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let pid: Option<str> = query_param(query, "projectId")
+    let para: Option<str> = query_param(query, "para")
+    let layer_q: Option<str> = query_param(query, "layer")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'workspaceId', workspace_id, 'projectId', project_id, 'paraLevel', para_level,
+            'layer', layer, 'entityKind', entity_kind, 'immutable', immutable, 'chars', char_length(content),
+            'path', path, 'title', title, 'tags', to_jsonb(tags), 'links', to_jsonb(links),
+            'editedByKind', edited_by_kind, 'editedByName', edited_by_name, 'version', version, 'updatedAt', updated_at
+         ) order by layer, path, title), '[]'::jsonb)::text as j
+         from wiki_notes
+         where workspace_id = $1::uuid and archived_at is null
+           and ($2::uuid is null or project_id = $2::uuid)
+           and ($3::text is null or para_level = $3)
+           and ($4::text is null or layer = $4)
+           and (project_id is null or can_access_project($1::uuid, project_id, $5::uuid))",
+        [sql.text(ws.id), sql_opt_text(pid), sql_opt_text(para), sql_opt_text(layer_q), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_wiki_note_show(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    match load_wiki_detail_json(ws, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+pub fn handle_wiki_note_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    if title.is_empty() { return err_resp(422u16, "invalid", "문서 제목을 써 주세요") }
+    let para: str = j_str(body, "paraLevel") ?? "inbox"
+    let layer: str = j_str(body, "layer") ?? (if para == "inbox" { "l3" } else { "l2" })
+    let entity_kind: str = j_str(body, "entityKind") ?? (if layer == "l1" { "core_context" } else if layer == "l3" { "raw" } else if para == "project" { "project" } else { "concept" })
+    let immutable: bool = j_bool(body, "immutable") ?? false
+    let prefix: str = if layer == "l1" { "00-Briefing/" } else if layer == "l3" { "30-Chronicle/" } else if entity_kind == "person" { "20-Wiki/People/" } else if entity_kind == "guide" { "20-Wiki/Guides/" } else if entity_kind == "persona" { "20-Wiki/Personas/" } else if para == "project" { "10-Projects/" } else if para == "area" { "20-Areas/" } else if para == "resource" { "30-Resources/" } else if para == "archive" { "40-Archives/" } else { "20-Wiki/" }
+    let raw_path: str = j_str(body, "path") ?? "${prefix}${title.replace(" ", "-")}.md"
+    let .Some(path) = normalize_note_path(raw_path) else { return err_resp(422u16, "invalid", "올바르지 않은 문서 경로예요") }
+    let default_body: str = if layer == "l2" {
+        "---\nlayer: l2\nkind: ${entity_kind}\n---\n\n# ${title}\n\n## Current\n\n- \n\n## History\n\n- \n\n## Open Questions\n\n- \n"
+    } else {
+        "---\nlayer: ${layer}\npara: ${para}\n---\n\n# ${title}\n\n"
+    }
+    let content: str = j_str(body, "content") ?? default_body
+    let meta: ParsedMarkdown = parse_markdown_meta(path, content)
+    let proj_id: Option<str> = j_str(body, "projectId")
+    if proj_id is .Some(pid) {
+        if ensure_project_access(ws, pid) is .Err(r) { return r }
+    }
+    let by_kind: str = if j_str(body, "editedByKind") == .Some("agent") || ws.scoped_token { "agent" } else { "human" }
+    let by_name: str = j_str(body, "editedByName") ?? (if by_kind == "agent" { "AI Agent" } else { actor_display_name(ws.user_id) })
+
+    let nid: str = db_str_opt(
+        "insert into wiki_notes
+            (workspace_id, project_id, para_level, layer, entity_kind, immutable, path, title, content, frontmatter, tags, links, edited_by_kind, edited_by_name, version)
+         values ($1::uuid, $2::uuid, $3, $4, $5, $6, $7, $8, $9, '{}'::jsonb,
+                 array(select x from jsonb_array_elements_text($10::jsonb) x),
+                 array(select x from jsonb_array_elements_text($11::jsonb) x),
+                 $12, $13, 1)
+         returning id::text as v",
+        [
+            sql.text(ws.id), sql_opt_text(proj_id), sql.text(para), sql.text(layer), sql.text(entity_kind), sql.bool(immutable),
+            sql.text(path), sql.text(title), sql.text(content),
+            sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)),
+            sql.text(by_kind), sql.text(by_name),
+        ],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    let _ = sql.exec(
+        "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+         values ($1::uuid, $2::uuid, 1, $3, $4, $5, $6, '문서 생성')",
+        [sql.text(nid), sql.text(ws.id), sql.text(title), sql.text(content), sql.text(by_kind), sql.text(by_name)],
+    ) catch { _ => 0i64 }
+    match load_wiki_detail_json(ws, nid) { .Ok(j) => json_resp(201u16, j), .Err(r) => r }
+}
+
+@derive(sql.Row)
+priv struct WikiPatchCurRow {
+    pub path: str,
+    pub title: str,
+    pub content: str,
+    pub immutable: bool,
+}
+
+pub fn handle_wiki_note_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let cur_opt: Option<WikiPatchCurRow> = sql.query_opt<WikiPatchCurRow>(
+        "select path, title, content, immutable from wiki_notes
+         where workspace_id = $1::uuid and id = $2::uuid and archived_at is null
+           and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(cur) = cur_opt else { return err_resp(404u16, "not_found", "not found") }
+    if j_str(body, "projectId") is .Some(npid) {
+        if !npid.trim().is_empty() {
+            if ensure_project_access(ws, npid) is .Err(r) { return r }
+        }
+    }
+    if cur.immutable {
+        return err_resp(403u16, "immutable_l3", "L3 불변 원본 기록은 덮어쓸 수 없어요. 새 기록으로 덧붙여 주세요")
+    }
+
+    let next_path: str = if j_str(body, "path") is .Some(p) {
+        let .Some(norm) = normalize_note_path(p) else { return err_resp(422u16, "invalid", "올바르지 않은 문서 경로예요") }
+        norm
+    } else { cur.path }
+    let next_content: str = j_str(body, "content") ?? cur.content
+    let next_title: str = j_str(body, "title") ?? cur.title
+    let meta: ParsedMarkdown = parse_markdown_meta(next_path, next_content)
+    let by_kind: str = if j_str(body, "editedByKind") == .Some("agent") || ws.scoped_token { "agent" } else { "human" }
+    let by_name: str = j_str(body, "editedByName") ?? (if by_kind == "agent" { "AI Agent" } else { actor_display_name(ws.user_id) })
+
+    let ver_opt: Option<I64Row> = sql.query_opt<I64Row>(
+        "update wiki_notes set
+            project_id = case when $3 then $4::uuid else project_id end,
+            para_level = coalesce($5, para_level),
+            path = $6, title = $7, content = $8,
+            tags = array(select x from jsonb_array_elements_text($9::jsonb) x),
+            links = array(select x from jsonb_array_elements_text($10::jsonb) x),
+            edited_by_kind = $11, edited_by_name = $12,
+            version = version + 1, updated_at = now()
+         where workspace_id = $1::uuid and id = $2::uuid and not immutable
+         returning version::bigint as v",
+        [
+            sql.text(ws.id), sql.text(id),
+            sql.bool(j_has(body, "projectId")), sql_opt_text(j_str(body, "projectId")),
+            sql_opt_text(j_str(body, "paraLevel")),
+            sql.text(next_path), sql.text(next_title), sql.text(next_content),
+            sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)),
+            sql.text(by_kind), sql.text(by_name),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(ver_row) = ver_opt else {
+        return err_resp(403u16, "immutable_l3", "L3 불변 원본 기록은 덮어쓸 수 없어요")
+    }
+    let ver: i64 = ver_row.v
+    let _ = sql.exec(
+        "insert into wiki_revisions (note_id, workspace_id, version, title, content, edited_by_kind, edited_by_name, summary)
+         values ($1::uuid, $2::uuid, $3::int, $4, $5, $6, $7, $8)",
+        [sql.text(id), sql.text(ws.id), sql.int(ver), sql.text(next_title), sql.text(next_content), sql.text(by_kind), sql.text(by_name), sql.text(j_str(body, "summary") ?? "문서 수정")],
+    ) catch { _ => 0i64 }
+    match load_wiki_detail_json(ws, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+pub fn handle_wiki_note_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let imm_row_opt: Option<BoolRow> = sql.query_opt<BoolRow>(
+        "select immutable as v from wiki_notes
+         where workspace_id = $1::uuid and id = $2::uuid and archived_at is null
+           and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(imm_row) = imm_row_opt else { return err_resp(404u16, "not_found", "not found") }
+    if imm_row.v {
+        return err_resp(403u16, "immutable_l3", "L3 불변 원본 기록은 삭제할 수 없어요")
+    }
+    let n: i64 = sql.exec("delete from wiki_notes where workspace_id = $1::uuid and id = $2::uuid and not immutable", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    if n == 0i64 { return err_resp(404u16, "not_found", "not found") }
+    no_content_resp()
+}
+
+pub fn handle_wiki_graph(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "with notes as (
+            select id, title, path, para_level, edited_by_kind, links,
+                   lower(regexp_replace(regexp_replace(path, '^.*/', ''), '\\.md$', '')) as stem
+            from wiki_notes
+            where workspace_id = $1::uuid and archived_at is null
+              and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid))
+        ),
+        expanded as (
+            select n.id as src_id, n.title as src_title, trim(lk) as target_raw,
+                   (select t.id from notes t where lower(t.title) = lower(trim(lk)) or t.stem = lower(trim(lk)) limit 1) as dst_id
+            from notes n, unnest(n.links) lk
+        ),
+        edges as (
+            select distinct src_id as source, dst_id as target from expanded where dst_id is not null and dst_id <> src_id
+        ),
+        connected as (
+            select source as id from edges union select target as id from edges
+        )
+        select jsonb_build_object(
+            'nodes', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'title', title, 'path', path, 'paraLevel', para_level, 'editedByKind', edited_by_kind) order by path) from notes), '[]'::jsonb),
+            'edges', coalesce((select jsonb_agg(jsonb_build_object('source', source, 'target', target)) from edges), '[]'::jsonb),
+            'health', jsonb_build_object(
+                'brokenLinks', coalesce((select jsonb_agg(jsonb_build_object('noteId', src_id, 'noteTitle', src_title, 'target', target_raw)) from expanded where dst_id is null), '[]'::jsonb),
+                'orphans', coalesce((select jsonb_agg(jsonb_build_object('id', n.id, 'title', n.title, 'path', n.path)) from notes n where n.id not in (select id from connected)), '[]'::jsonb)
+            )
+        )::text as j",
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_wiki_import(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let files: Vec<std.json.Value> = j_val_list(body, "files")
+    if files.len() > 200u64 {
+        return err_resp(422u16, "invalid", "Import batch cannot exceed 200 files")
+    }
+    let by_name: str = actor_display_name(ws.user_id)
+    let count: i64 = 0i64
+    for item in files {
+        let raw_path: str = j_str(item, "path") ?? ""
+        let content: str = j_str(item, "content") ?? ""
+        let .Some(path) = normalize_note_path(raw_path) else { continue }
+        let meta: ParsedMarkdown = parse_markdown_meta(path, content)
+        let affected: i64 = sql.exec(
+            "insert into wiki_notes
+                (workspace_id, para_level, path, title, content, frontmatter, tags, links, edited_by_kind, edited_by_name, version)
+             values ($1::uuid, $2, $3, $4, $5, '{}'::jsonb,
+                     array(select x from jsonb_array_elements_text($6::jsonb) x),
+                     array(select x from jsonb_array_elements_text($7::jsonb) x),
+                     'human', $8, 1)
+             on conflict (workspace_id, path) do update set
+                para_level = excluded.para_level, title = excluded.title, content = excluded.content,
+                tags = excluded.tags, links = excluded.links, edited_by_kind = 'human', edited_by_name = excluded.edited_by_name,
+                version = wiki_notes.version + 1, updated_at = now()
+             where not wiki_notes.immutable and (wiki_notes.project_id is null or can_access_project($1::uuid, wiki_notes.project_id, $9::uuid))",
+            [sql.text(ws.id), sql.text(meta.para_level), sql.text(path), sql.text(meta.title), sql.text(content), sql.text(vec_to_pg_array_json(meta.tags)), sql.text(vec_to_pg_array_json(meta.links)), sql.text(by_name), sql.text(ws.user_id)],
+        ) catch { _ => continue }
+        if affected > 0i64 {
+            count += 1i64
+        }
+    }
+    json_resp(200u16, "{\"imported\":${count}}")
+}
+
+@derive(sql.Row)
+priv struct ZipNoteRow {
+    pub path: str,
+    pub content: str,
+}
+
+pub fn handle_wiki_export_zip(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let rows: Vec<ZipNoteRow> = sql.query_as<ZipNoteRow>(
+        "select path, content from wiki_notes
+         where workspace_id = $1::uuid and archived_at is null
+           and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid))
+         order by path",
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    let archive: zip.Archive = zip.Archive.new()
+    let seen_paths: Vec<str> = []
+    for r in rows {
+        let .Some(safe_path) = normalize_note_path(r.path) else { continue }
+        if seen_paths.contains(safe_path) { continue }
+        seen_paths.push(safe_path.clone())
+        let _ = archive.put(safe_path, std.bytes.of_str(r.content), zip.Method.Deflated) catch { _ => return err_resp(500u16, "zip_error", "Failed to pack wiki note into ZIP") }
+    }
+    let bytes: Vec<u8> = archive.to_bytes()
+    let hdrs: str = base_headers()
+    hdrs.push("Content-Disposition: attachment; filename=\"accord-wiki-${slug}.zip\"\r\n")
+    http.Response {
+        status: 200u16,
+        content_type: "application/zip",
+        headers: hdrs,
+        body: .Bytes(bytes),
+    }
+}
+
+priv fn is_safe_ws_slug(s: str) -> bool {
+    if s.is_empty() || s.len() > 64u64 { return false }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        let ok: bool = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn handle_wiki_sync(req: http.Request, slug: str) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Fs } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    if !is_safe_ws_slug(ws.slug) { return err_resp(400u16, "bad_slug", "Invalid workspace slug") }
+    let root: str = (std.sys.Env.var("ACCORD_VAULT_DIR") ?? "").trim().clone()
+    if root.is_empty() { return err_resp(422u16, "invalid", "ACCORD_VAULT_DIR이 설정되지 않았어요") }
+    let ws_root: str = std.path.join(root, ws.slug)
+    let rows: Vec<ZipNoteRow> = sql.query_as<ZipNoteRow>(
+        "select path, content from wiki_notes where workspace_id = $1::uuid and archived_at is null and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid))",
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    let synced: i64 = 0i64
+    for r in rows {
+        let .Some(safe_path) = normalize_note_path(r.path) else { continue }
+        let dest: str = std.path.join(ws_root, safe_path)
+        if !dest.starts_with(ws_root) { continue }
+        let parent_opt: Option<str> = try std.path.parent(dest)
+        if parent_opt is .Some(dir) {
+            let _ = std.sys.Fs.make_dir_all(dir) catch { _ => () }
+        }
+        let ok: bool = (try { std.sys.write_text(dest, r.content)?; true } catch { _ => false })
+        if ok { synced += 1i64 }
+    }
+    json_resp(200u16, "{\"synced\":${synced}}")
+}
+
+// ---------- CLI 에이전트 활동 (agent_sessions 재사용) ----------
+
+pub fn handle_cli_activity_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let pid: Option<str> = query_param(query, "projectId")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'provider', provider, 'sessionKey', session_key, 'folder', folder,
+            'projectId', project_id, 'branch', branch, 'model', model, 'turns', turns,
+            'activeSeconds', active_seconds, 'files', files, 'commits', commits,
+            'prompts', prompts, 'outcome', outcome, 'startedAt', started_at, 'endedAt', ended_at
+         ) order by started_at desc), '[]'::jsonb)::text as j
+         from agent_sessions
+         where workspace_id = $1::uuid
+           and ($2::uuid is null or project_id = $2::uuid)
+           and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))",
+        [sql.text(ws.id), sql_opt_text(pid), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_cli_activity_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let provider: str = j_str(body, "provider") ?? "cli"
+    let skey: str = truncate_utf8((j_str(body, "sessionKey") ?? "").trim().clone(), 200u64)
+    if skey.is_empty() { return err_resp(422u16, "invalid", "sessionKey is required") }
+    let pid: Option<str> = j_str(body, "projectId")
+    if pid is .Some(p) {
+        if ensure_project_access(ws, p) is .Err(r) { return r }
+    }
+    let active_secs: i64 = j_int(body, "activeSeconds") ?? 60i64
+    let turns: i64 = j_int(body, "turns") ?? 1i64
+    let id: str = db_str_opt(
+        "insert into agent_sessions
+            (workspace_id, provider, session_key, folder, project_id, project_by, started_at, ended_at,
+             turns, active_seconds, model, branch, files, commits, prompts, outcome)
+         values ($1::uuid, $2, $3, coalesce($4, ''), $5::uuid, case when $5 is null then 'none' else 'manual' end,
+                 now() - make_interval(secs => $6::double precision), now(), $7::int, $6::int, $8, $9,
+                 coalesce($10::jsonb, '[]'::jsonb), coalesce($11::jsonb, '[]'::jsonb), coalesce($12::jsonb, '[]'::jsonb), $13)
+         on conflict (workspace_id, provider, session_key)
+         do update set ended_at = excluded.ended_at, turns = excluded.turns, active_seconds = excluded.active_seconds,
+             branch = excluded.branch, files = excluded.files, commits = excluded.commits, outcome = excluded.outcome, updated_at = now()
+         returning id::text as v",
+        [
+            sql.text(ws.id), sql.text(provider), sql.text(skey), sql_opt_text(j_str(body, "folder")),
+            sql_opt_text(pid), sql.int(active_secs), sql.int(turns),
+            sql_opt_text(j_str(body, "model")), sql_opt_text(j_str(body, "branch")),
+            sql_opt_text(j_raw(body, "files")), sql_opt_text(j_raw(body, "commits")),
+            sql_opt_text(j_raw(body, "prompts")), sql_opt_text(j_str(body, "outcome")),
+        ],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    json_resp(201u16, "{\"id\":${std.json.encode(id)}}")
+}
+
+// ---------- Global Search (Cmd+K: Wiki, Projects, Tasks, Events, Goals, Weekly Focus, Principles, Notes) ----------
+
+pub fn handle_search(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let q_str: str = (query_param(query, "q") ?? "").trim().clone()
+    if q_str.is_empty() {
+        return json_resp(200u16, "{\"projects\":[],\"tasks\":[],\"events\":[],\"goals\":[],\"compassGoals\":[],\"missions\":[],\"records\":[],\"wikiNotes\":[]}")
+    }
+    let pat: str = "%${escape_ilike(q_str)}%"
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'projects', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'key', key, 'name', name, 'kind', kind)) from (select id, key, name, kind from projects where workspace_id = $1::uuid and archived_at is null and can_access_project($1::uuid, id, $3::uuid) and (name ilike $2 escape '\\' or key ilike $2 escape '\\') order by position, name limit 8) x), '[]'::jsonb),
+            'tasks', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'projectId', project_id, 'number', number, 'title', title, 'status', status, 'plannedOn', planned_on)) from (select id, project_id, number, title, status, planned_on from tasks where workspace_id = $1::uuid and archived_at is null and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid)) and (title ilike $2 escape '\\' or description ilike $2 escape '\\') order by updated_at desc limit 8) x), '[]'::jsonb),
+            'events', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'title', title, 'startsAt', starts_at, 'endsAt', ends_at, 'allDay', all_day)) from (select id, title, starts_at, ends_at, all_day from events where workspace_id = $1::uuid and hidden_at is null and (title ilike $2 escape '\\' or location ilike $2 escape '\\' or note ilike $2 escape '\\') order by starts_at desc limit 6) x), '[]'::jsonb),
+            'goals', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'title', title, 'status', status, 'dueOn', due_on)) from (select id, title, status, due_on from goals where workspace_id = $1::uuid and (title ilike $2 escape '\\' or statement ilike $2 escape '\\') order by updated_at desc limit 6) x), '[]'::jsonb),
+            'compassGoals', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'weekStart', week_start, 'title', title)) from (select id, week_start, title from compass_goals where workspace_id = $1::uuid and title ilike $2 escape '\\' order by week_start desc limit 6) x), '[]'::jsonb),
+            'missions', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'kind', kind, 'snippet', left(body, 100), 'createdAt', created_at)) from (select id, kind, body, created_at from mission_versions where workspace_id = $1::uuid and body ilike $2 escape '\\' order by created_at desc limit 6) x), '[]'::jsonb),
+            'records', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'recordedOn', recorded_on, 'title', title, 'snippet', left(body, 140))) from (select id, recorded_on, title, body from records where workspace_id = $1::uuid and (title ilike $2 escape '\\' or body ilike $2 escape '\\') order by recorded_on desc limit 8) x), '[]'::jsonb),
+            'wikiNotes', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'path', path, 'title', title, 'paraLevel', para_level)) from (select id, path, title, para_level from wiki_notes where workspace_id = $1::uuid and archived_at is null and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid)) and (title ilike $2 escape '\\' or path ilike $2 escape '\\' or content ilike $2 escape '\\') order by updated_at desc limit 8) x), '[]'::jsonb)
+         )::text as j",
+        [sql.text(ws.id), sql.text(pat), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+// ---------- 표준 MCP JSON-RPC 2.0 엔드포인트 (/api/mcp) ----------
+
+priv fn mcp_rpc_err(status: u16, id_raw: str, code: i64, message: str) -> http.Response {
+    json_resp(status, "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"error\":{\"code\":${code},\"message\":${std.json.encode(message)}}}")
+}
+
+priv fn mcp_tool_ok(id_raw: str, text_out: str) -> http.Response {
+    json_resp(200u16, "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(text_out)}}]}}")
+}
+
+priv fn mcp_tool_err(id_raw: str, msg: str) -> http.Response {
+    json_resp(200u16, "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${std.json.encode(msg)}}]}}")
+}
+
+priv fn mcp_from_http_err(id_raw: str, resp: http.Response) -> http.Response {
+    let txt: str = match resp.body {
+        .Text(s) => s,
+        _ => "Tool request failed (HTTP ${resp.status})",
+    }
+    if resp.status >= 500u16 {
+        return mcp_rpc_err(200u16, id_raw, -32603i64, txt)
+    }
+    mcp_tool_err(id_raw, txt)
+}
+
+@derive(sql.Row)
+priv struct McpExistingNoteRow {
+    pub project_id: Option<str>,
+    pub immutable: bool,
+    pub layer: str,
+    pub entity_kind: str,
+    pub para_level: str,
+}
+
+pub fn handle_mcp(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user_mcp(req) { .Ok(u) => u, .Err(r) => return r }
+    let raw_body: str = req_body_str(req)
+    if raw_body.trim().is_empty() {
+        return mcp_rpc_err(400u16, "null", -32700i64, "Parse error: empty body")
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(raw_body)
+    let .Ok(body) = parsed else {
+        return mcp_rpc_err(400u16, "null", -32700i64, "Parse error: invalid JSON")
+    }
+    let method: str = j_str(body, "method") ?? ""
+
+    // JSON-RPC 2.0 notifications (no id, or notifications/*) receive HTTP 202 with empty body
+    if !j_has(body, "id") || method.starts_with("notifications/") {
+        return http.Response {
+            status: 202u16,
+            content_type: "",
+            headers: base_headers(),
+            body: .Empty,
+        }
+    }
+
+    let id_raw: str = j_raw(body, "id") ?? "null"
+
+    if method == "ping" {
+        return json_resp(200u16, "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{}}")
+    }
+    if method == "initialize" {
+        let params_opt: Option<std.json.Value> = j_get(body, "params")
+        let req_ver: str = if params_opt is .Some(p) { j_str(p, "protocolVersion") ?? "" } else { "" }
+        let neg_ver: str = if req_ver == "2024-11-05" || req_ver == "2025-03-26" { req_ver } else { "2025-03-26" }
+        return json_resp(200u16, "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"protocolVersion\":${std.json.encode(neg_ver)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"accord-blood\",\"version\":\"0.1.0\"}}}")
+    }
+    if method == "tools/list" {
+        return json_resp(200u16, "{\"jsonrpc\":\"2.0\",\"id\":${id_raw},\"result\":{\"tools\":[{\"name\":\"accord_briefing\",\"description\":\"Load L1 Core Context, Memory Briefing (12,000-char budget), active project ledger, and open tasks\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"accord_log_episode\",\"description\":\"Append an immutable L3 daily log entry (decision, correction, observation, session_summary)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"},\"kind\":{\"type\":\"string\"},\"project\":{\"type\":\"string\"},\"day\":{\"type\":\"string\"}},\"required\":[\"title\",\"content\"]}},{\"name\":\"accord_propose_dream\",\"description\":\"Submit a pending human-approval proposal (roles, goals, projects, tasks, L1/L2 wiki ops)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"title\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},\"ops\":{\"type\":\"array\"}},\"required\":[\"title\",\"ops\"]}},{\"name\":\"accord_ledger_tree\",\"description\":\"List canonical Roles -> Areas -> Projects ledger hierarchy\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"wiki_list\",\"description\":\"List L1/L2/L3 Markdown wiki notes\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}},{\"name\":\"wiki_read\",\"description\":\"Read a Markdown note by path or title\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}},\"required\":[\"path\"]}},{\"name\":\"wiki_write\",\"description\":\"Propose creating or updating a mutable L1/L2 Markdown note (lands in Approval Queue)\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"},\"title\":{\"type\":\"string\"},\"content\":{\"type\":\"string\"}},\"required\":[\"path\",\"content\"]}},{\"name\":\"wiki_search\",\"description\":\"Search wiki notes by keyword\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"}},\"required\":[\"query\"]}},{\"name\":\"tasks_list\",\"description\":\"List open tasks in workspace\",\"inputSchema\":{\"type\":\"object\",\"properties\":{}}}]}}")
+    }
+    if method == "tools/call" {
+        let ws_id: str = if user.scoped_workspace_id is .Some(id) {
+            id
+        } else {
+            let wid_opt: Option<str> = db_str_opt(
+                "select w.id::text as v from workspaces w join workspace_members m on m.workspace_id = w.id and m.user_id = $1::uuid where not w.locked order by w.position limit 1",
+                [sql.text(user.id)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+            wid_opt ?? ""
+        }
+        if ws_id.is_empty() {
+            return mcp_tool_err(id_raw, "Workspace not found")
+        }
+        let params: std.json.Value = j_get(body, "params") ?? body
+        let tool: str = j_str(params, "name") ?? ""
+        let args: std.json.Value = j_get(params, "arguments") ?? params
+
+        if tool == "accord_briefing" {
+            match build_briefing_json(ws_id, user.id) {
+                .Ok(j) => return mcp_tool_ok(id_raw, j),
+                .Err(r) => return mcp_from_http_err(id_raw, r),
+            }
+        }
+        if tool == "accord_log_episode" {
+            if require_write_user(user) is .Err(_) {
+                return mcp_tool_err(id_raw, "Forbidden: read-only token cannot log episodes")
+            }
+            let etitle: str = (j_str(args, "title") ?? "").trim().clone()
+            let econtent: str = (j_str(args, "content") ?? "").trim().clone()
+            if etitle.is_empty() || econtent.is_empty() {
+                return mcp_tool_err(id_raw, "Invalid params: title and content are required")
+            }
+            let ekind: str = j_str(args, "kind") ?? "observation"
+            let eday: str = j_str(args, "day") ?? (db_str_opt("select to_char(now() at time zone 'Asia/Seoul', 'YYYY-MM-DD') as v", []) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") } ?? "2027-01-01")
+            let epname: str = (j_str(args, "project") ?? "").trim().clone()
+            let epid: Option<str> = .None
+            if !epname.is_empty() {
+                let resolved: Option<ResolvedProjectRow> = match resolve_project_by_name_or_key(ws_id, user.id, epname) {
+                    .Ok(r) => r,
+                    .Err(resp) => return mcp_from_http_err(id_raw, resp),
+                }
+                if resolved is .Some(rp) {
+                    epid = .Some(rp.id)
+                    epname = rp.name
+                }
+            }
+            let eprov: str = j_str(args, "provider") ?? "cli"
+            let eby: str = j_str(args, "agent") ?? "MCP Agent"
+            match append_episode_to_db(ws_id, eday, ekind, etitle, econtent, epid, epname, eprov, eby) {
+                .Ok(j) => return mcp_tool_ok(id_raw, j),
+                .Err(r) => return mcp_from_http_err(id_raw, r),
+            }
+        }
+        if tool == "accord_propose_dream" {
+            if require_write_user(user) is .Err(_) {
+                return mcp_tool_err(id_raw, "Forbidden: read-only token cannot propose changes")
+            }
+            let dtitle: str = (j_str(args, "title") ?? "").trim().clone()
+            if dtitle.is_empty() {
+                return mcp_tool_err(id_raw, "Invalid params: title is required")
+            }
+            let dsum: str = j_str(args, "summary") ?? ""
+            let dby: str = j_str(args, "agent") ?? "MCP Agent"
+            let dops: str = j_raw(args, "ops") ?? "[]"
+            match create_dream_proposal_db(ws_id, user.id, .None, "agent", dtitle, dsum, dby, dops) {
+                .Ok(j) => return mcp_tool_ok(id_raw, j),
+                .Err(r) => return mcp_from_http_err(id_raw, r),
+            }
+        }
+        if tool == "accord_ledger_tree" {
+            let j: str = db_json_one(
+                "select jsonb_build_object(
+                    'roles', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'name', name, 'statement', statement) order by position) from life_roles where workspace_id = $1::uuid and not archived), '[]'::jsonb),
+                    'projects', coalesce((select jsonb_agg(jsonb_build_object('id', id, 'key', key, 'name', name, 'treeLevel', tree_level, 'status', status, 'parentId', parent_id, 'roleId', role_id) order by position) from projects where workspace_id = $1::uuid and archived_at is null and can_access_project($1::uuid, id, $2::uuid)), '[]'::jsonb)
+                 )::text as j",
+                [sql.text(ws_id), sql.text(user.id)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+            return mcp_tool_ok(id_raw, j)
+        }
+        if tool == "wiki_list" {
+            let j: str = db_json_one(
+                "select coalesce(jsonb_agg(jsonb_build_object('id', id, 'path', path, 'title', title, 'layer', layer, 'entityKind', entity_kind, 'immutable', immutable, 'para', para_level) order by layer, path), '[]'::jsonb)::text as j
+                 from wiki_notes where workspace_id = $1::uuid and archived_at is null and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid))",
+                [sql.text(ws_id), sql.text(user.id)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+            return mcp_tool_ok(id_raw, j)
+        }
+        if tool == "wiki_read" {
+            let p: str = (j_str(args, "path") ?? "").trim().clone()
+            if p.is_empty() {
+                return mcp_tool_err(id_raw, "Invalid params: path is required")
+            }
+            let content_opt: Option<str> = db_str_opt(
+                "select content as v from wiki_notes where workspace_id = $1::uuid and archived_at is null and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid)) and (path = $2 or title = $2) limit 1",
+                [sql.text(ws_id), sql.text(p), sql.text(user.id)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+            let .Some(content) = content_opt else {
+                return mcp_tool_err(id_raw, "Note not found: ${p}")
+            }
+            return mcp_tool_ok(id_raw, content)
+        }
+        if tool == "wiki_search" {
+            let raw_q: str = (j_str(args, "query") ?? "").trim().clone()
+            if raw_q.is_empty() {
+                return mcp_tool_err(id_raw, "Invalid params: query is required")
+            }
+            let pat: str = "%${escape_ilike(raw_q)}%"
+            let j: str = db_json_one(
+                "select coalesce(jsonb_agg(jsonb_build_object('id', n.id, 'path', n.path, 'title', n.title, 'layer', n.layer)), '[]'::jsonb)::text as j
+                 from (
+                    select id, path, title, layer from wiki_notes
+                    where workspace_id = $1::uuid and archived_at is null
+                      and (project_id is null or can_access_project($1::uuid, project_id, $3::uuid))
+                      and (title ilike $2 escape '\\' or content ilike $2 escape '\\' or path ilike $2 escape '\\')
+                    order by updated_at desc
+                    limit 50
+                 ) n",
+                [sql.text(ws_id), sql.text(pat), sql.text(user.id)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+            return mcp_tool_ok(id_raw, j)
+        }
+        if tool == "wiki_write" {
+            if require_write_user(user) is .Err(_) {
+                return mcp_tool_err(id_raw, "Forbidden: read-only token cannot propose wiki edits")
+            }
+            let raw_p: str = j_str(args, "path") ?? "20-Wiki/Agent-Note.md"
+            let .Some(path) = normalize_note_path(raw_p) else {
+                return mcp_tool_err(id_raw, "Invalid path")
+            }
+            let ex_opt: Option<McpExistingNoteRow> = sql.query_opt<McpExistingNoteRow>(
+                "select project_id::text as project_id, immutable, layer, entity_kind, para_level
+                 from wiki_notes where workspace_id = $1::uuid and path = $2",
+                [sql.text(ws_id), sql.text(path)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+
+            let wlayer: str = j_str(args, "layer") ?? "l2"
+            let wkind: str = j_str(args, "entityKind") ?? "concept"
+            let content: str = j_str(args, "content") ?? ""
+            let meta: ParsedMarkdown = parse_markdown_meta(path, content)
+            let wpara: str = meta.para_level
+            if ex_opt is .Some(ex) {
+                if ex.project_id is .Some(epid) {
+                    let ok: bool = db_bool_one(
+                        "select can_access_project($1::uuid, $2::uuid, $3::uuid) as v",
+                        [sql.text(ws_id), sql.text(epid), sql.text(user.id)],
+                    ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+                    if !ok {
+                        return mcp_tool_err(id_raw, "Forbidden: no access to restricted project note")
+                    }
+                }
+                if ex.immutable {
+                    return mcp_tool_err(id_raw, "Cannot overwrite immutable L3 raw log; use accord_log_episode")
+                }
+                if !j_has(args, "layer") { wlayer = ex.layer }
+                if !j_has(args, "entityKind") { wkind = ex.entity_kind }
+                wpara = ex.para_level
+            }
+            let agent: str = j_str(args, "agent") ?? "MCP Agent"
+            let title: str = j_str(args, "title") ?? meta.title
+            let op_json: str = "[{\"id\":\"mcp-w-1\",\"kind\":\"upsert_wiki\",\"summary\":${std.json.encode("${agent} proposed wiki update")},\"payload\":{\"path\":${std.json.encode(path)},\"title\":${std.json.encode(title)},\"layer\":${std.json.encode(wlayer)},\"entityKind\":${std.json.encode(wkind)},\"paraLevel\":${std.json.encode(wpara)},\"content\":${std.json.encode(content)}}}]"
+            match create_dream_proposal_db(ws_id, user.id, .None, "agent", "MCP Wiki Proposal: ${title}", "${agent} proposed updating ${path}. Review and approve in the Approval Queue.", agent, op_json) {
+                .Ok(j) => return mcp_tool_ok(id_raw, j),
+                .Err(r) => return mcp_from_http_err(id_raw, r),
+            }
+        }
+        if tool == "tasks_list" {
+            let j: str = db_json_one(
+                "select coalesce(jsonb_agg(jsonb_build_object('id', id, 'title', title, 'status', status, 'plannedOn', planned_on, 'dueOn', due_on)), '[]'::jsonb)::text as j
+                 from tasks where workspace_id = $1::uuid and archived_at is null and status <> 'done' and (project_id is null or can_access_project($1::uuid, project_id, $2::uuid))",
+                [sql.text(ws_id), sql.text(user.id)],
+            ) catch { e => return mcp_rpc_err(200u16, id_raw, -32603i64, "Database error: ${std.text.show(e)}") }
+            return mcp_tool_ok(id_raw, j)
+        }
+        return mcp_tool_err(id_raw, "Unknown tool: ${tool}")
+    }
+    mcp_rpc_err(200u16, id_raw, -32601i64, "Method not found")
+}

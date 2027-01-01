@@ -1,0 +1,133 @@
+# Repository, Database Migrations, Web, and Blood Server CI checks.
+name: checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  repository:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Check layout, docs, and source rules
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            python3 scripts/check-file-layout.py --base "origin/${{ github.base_ref }}"
+            python3 scripts/check-docs.py --base "origin/${{ github.base_ref }}"
+            python3 scripts/check-code.py --base "origin/${{ github.base_ref }}"
+            git diff --check "origin/${{ github.base_ref }}...HEAD"
+          else
+            python3 scripts/check-docs.py
+          fi
+      - name: Validate OpenSpec specs
+        if: hashFiles('openspec/config.yaml') != ''
+        run: npx --yes @fission-ai/openspec@2.4.1 validate --all --strict
+      - name: Validate D2 diagrams (zero warnings)
+        if: hashFiles('docs/architecture/**/*.d2') != ''
+        run: |
+          ver="0.12.1"
+          archive="d2-v${ver}-linux-amd64.tar.gz"
+          sha256="a8f0d81ba6f9899ea077abdb50e8dde210de012c0f9234ae1d1aee15e6165bfe"
+          mkdir -p /tmp/d2-dl
+          curl -fsSL --retry 5 --connect-timeout 15 --max-time 120 \
+            "https://github.com/terrastruct/d2/releases/download/v${ver}/${archive}" \
+            -o "/tmp/d2-dl/${archive}"
+          printf '%s  %s\n' "${sha256}" "/tmp/d2-dl/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/d2-dl/${archive}" -C /tmp
+          D2="/tmp/d2-v${ver}/bin/d2"
+          find docs/architecture -name '*.d2' -print0 | while IFS= read -r -d '' f; do
+            "$D2" --layout=dagre "$f" - >/dev/null 2>/tmp/d2.err
+            if grep -qi 'warn:' /tmp/d2.err; then cat /tmp/d2.err >&2; exit 1; fi
+          done
+
+  migrations:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: accord_ci_password
+          POSTGRES_DB: accord_ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d accord_ci"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Apply migrations twice (fresh + idempotent)
+        env:
+          DATABASE_URL: postgres://postgres:accord_ci_password@127.0.0.1:5432/accord_ci
+        run: |
+          ./scripts/migrate.sh
+          ./scripts/migrate.sh
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: node --test web/tests/privacy.node.mjs
+      - run: pnpm check:web
+      - run: pnpm test:web
+      - run: pnpm build:web
+
+  server-blood:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install Clang 18 & Blood v0.0.30
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          ver="0.0.30"
+          archive="blood-${ver}-linux-x86_64.tar.gz"
+          sha256="634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab"
+          url="https://github.com/anomalyco/blood/releases/download/v${ver}/${archive}"
+          mkdir -p "$HOME/.local/blood" /tmp/blood-dl
+          curl -fsSL --retry 5 --connect-timeout 15 --max-time 120 \
+            "${url}" -o "/tmp/blood-dl/${archive}"
+          printf '%s  %s\n' "${sha256}" "/tmp/blood-dl/${archive}" | sha256sum -c -
+          tar -xzf "/tmp/blood-dl/${archive}" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Check, test, and build Blood binary
+        env:
+          BLOOD_CC: clang-18
+        run: |
+          cd server
+          blood --version
+          blood check
+          test_out="$(blood test)"
+          echo "$test_out"
+          echo "$test_out" | grep -Eq 'executed=[1-9]'
+          blood build -o accord-server
+          ls -lh accord-server

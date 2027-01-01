@@ -1,0 +1,79 @@
+/* 휴대폰(760px 이하) 배치. 데스크톱 배치는 건드리지 않는다. */
+.m-only { display: none; }
+
+@media (max-width: 760px) {
+  .m-only { display: inline-flex; align-self: flex-start; }
+  /* 손가락으로 누르는 칸: 보이는 크기는 두고 누르는 자리만 넓힌다. */
+  .shell .status-btn { position: relative; }
+  .shell .status-btn::after { content: ""; position: absolute; inset: -10px -8px; }
+  .shell .nav-btn { width: 36px; height: 36px; }
+  .shell .nav-btn.wide { width: auto; height: 36px; }
+  .shell { flex-direction: column; gap: 0; padding: 0; height: 100%; min-height: 0; }
+  .shell .panel { flex: 1 1 auto; border-radius: 0; min-height: 0; }
+
+  /* 머리글 */
+  .shell .page-head { flex-wrap: wrap; gap: 6px 10px; padding: 14px 14px 10px; }
+  .shell .page-title { font-size: var(--fs-20); }
+  .shell .page-title + .page-sub { align-self: auto; padding: 0; }
+  .shell .page-date { margin-left: auto; }
+
+  .shell .day-head { flex-wrap: wrap; gap: 8px 12px; padding: 14px; }
+  .shell .day-num { font-size: var(--fs-34); }
+
+  /* 휴대폰에서는 옆 여백만 줄인다. */
+  .shell .day-grid, .shell .day-below, .shell .rec-grid, .shell .bd-grid, .shell .ms-grid, .shell .ms-main,
+  .shell .ms-two, .shell .goal-top, .shell .cp-grid, .shell .td-grid, .shell .pj-bl, .shell .pj-set {
+    padding-left: 10px; padding-right: 10px;
+  }
+  .shell .ms-text { min-height: 240px; padding: 14px 16px; }
+
+  /* 표처럼 생긴 행 */
+  .shell .goal-head { flex-wrap: wrap; }
+  .shell .goal-evidence { flex-wrap: wrap; gap: 8px 14px; }
+  .shell .bd-organize .hint { margin-left: 0; }
+
+  .shell .pj-blr { grid-template-columns: 22px minmax(0, 1fr) auto; }
+  .shell .pj-blr > :nth-child(2), .shell .pj-blr > :nth-child(4), .shell .pj-blr > :nth-child(5) { display: none; }
+  .shell .td-grid { flex: none; }
+  .shell .td-main { overflow: visible; padding: 14px; }
+  .shell .td-top { flex-wrap: wrap; }
+}
+
+/* 가운데 판이 좁을 때(태블릿 폭, 사이드바를 편 창 등). 화면 폭이 아니라 판 폭을 본다. */
+.shell .panel { container: main / inline-size; }
+@container main (max-width: 620px) {
+  .shell .day-head { flex-wrap: wrap; gap: 8px 12px; }
+  .shell .day-head > :last-child:not(.day-nav) { flex-basis: 100%; margin-left: 0; }
+  .shell .tb-grid-head, .shell .tb-allday, .shell .tb-body { grid-template-columns: minmax(0, 1fr) 32px minmax(0, 1fr); }
+  .shell .tb-head > * { grid-column: auto !important; }
+  .shell .page-head { flex-wrap: wrap; gap: 6px 10px; }
+  .shell .page-head > .page-sub { flex-basis: 100%; order: 3; }
+
+  .shell .day-grid, .shell .day-below, .shell .rec-grid, .shell .bd-grid, .shell .ms-grid, .shell .ms-main,
+  .shell .ms-two, .shell .goal-top, .shell .cp-grid, .shell .td-grid, .shell .pj-bl, .shell .pj-set {
+    grid-template-columns: minmax(0, 1fr); gap: 10px;
+  }
+
+  .shell .week, .shell .month { overflow-x: auto; }
+  .shell .week > .wk-row { min-width: 760px; }
+  .shell .mo-grid, .shell .mo-wd { min-width: 640px; }
+
+  .shell .goal-steps .step-row { grid-template-columns: 16px minmax(0, 1fr) 104px 28px; }
+  .shell .goal-steps .step-row > :nth-child(4) { display: none; }
+  .shell .goal-steps .goal-where-inline { display: inline; }
+  .shell .goal-head, .shell .goal-evidence { flex-wrap: wrap; }
+  .shell .btn { white-space: nowrap; }
+}
+
+/* 터치 기기에서는 호버 전용 컨트롤을 항상 노출한다. */
+@media (hover: none) and (pointer: coarse) {
+  .pj-cal-hint { display: none; }
+  .row-more, .pj-card .card-more, .pj-inline-chip.subtle-empty { opacity: 1; }
+  .cp-goal-links { display: flex; }
+  .row-more { width: 32px; height: 32px; }
+}
+
+/* 태블릿 폭(판 480~620px)의 MONTH는 일곱 칸을 줄여 한 화면에 둔다. */
+@container main (min-width: 481px) and (max-width: 620px) {
+  .shell .mo-grid, .shell .mo-wd { min-width: 0; }
+}

@@ -1,0 +1,262 @@
+{
+  "name": "Accord Daily Dreaming (Optional Schedule Skeleton - Requires External LLM Node)",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## Optional Schedule Skeleton\n\nAccord has **no built-in server LLM**. `GET /episodes` returns raw L3 episodes (`suggestedOps: []`).\n\nTo enable automated daily dreaming:\n1. Replace the placeholder **Distill L3 with External LLM** node with your preferred LLM node (OpenAI, Anthropic, Ollama, etc.).\n2. Have that node emit `{ \"title\": \"...\", \"summary\": \"...\", \"ops\": [ ... ] }` where `ops` is a non-empty array of Accord dream operations.\n3. The workflow guards against empty `ops` and submits proposals with `autoApply: false` so every mutation waits in Accord's human Approval Queue.",
+        "height": 260,
+        "width": 520
+      },
+      "id": "note-setup",
+      "name": "Setup Instructions",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        180,
+        -60
+      ]
+    },
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "cronExpression",
+              "expression": "30 6 * * *"
+            }
+          ]
+        }
+      },
+      "id": "trigger-daily",
+      "name": "Daily 06:30 Trigger",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        200,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "method": "GET",
+        "url": "={{ $env.ACCORD_BASE_URL }}/api/w/{{ $env.ACCORD_WORKSPACE }}/episodes?days=1",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.ACCORD_SYNC_TOKEN }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fetch-episodes",
+      "name": "1. Read L3 Daily Chronicle",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        260
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-episodes",
+              "leftValue": "={{ $json.count }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-has-episodes",
+      "name": "Has New L3 Entries?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        680,
+        260
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "llm-distill-placeholder",
+      "name": "2. [REQUIRED] Distill L3 with External LLM (Replace Me)",
+      "notes": "Replace this NoOp placeholder with an LLM node that reads $json.entries and outputs { day, title, summary, ops: [...] }. Until replaced, ops remains empty and the next guard safely skips submission.",
+      "notesInFlow": true,
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        940,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "has-ops",
+              "leftValue": "={{ Array.isArray($json.ops) ? $json.ops.length : 0 }}",
+              "rightValue": 0,
+              "operator": {
+                "type": "number",
+                "operation": "gt"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "check-has-ops",
+      "name": "Has Non-Empty Ops?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1200,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $env.ACCORD_BASE_URL }}/api/w/{{ $env.ACCORD_WORKSPACE }}/dream-proposals",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Authorization",
+              "value": "=Bearer {{ $env.ACCORD_SYNC_TOKEN }}"
+            },
+            {
+              "name": "Content-Type",
+              "value": "application/json"
+            }
+          ]
+        },
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ title: $json.title || ('Daily Dreaming Digest (' + ($json.day || new Date().toISOString().slice(0, 10)) + ')'), summary: $json.summary || '', sourceKind: 'n8n-daily', autoApply: false, ops: $json.ops }) }}",
+        "options": {}
+      },
+      "id": "create-proposal",
+      "name": "3. Submit Pending Dream Proposal (Human Gate)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1460,
+        120
+      ]
+    },
+    {
+      "parameters": {},
+      "id": "skip-empty",
+      "name": "Skip (No Episodes or Empty Ops)",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [
+        1460,
+        340
+      ]
+    }
+  ],
+  "connections": {
+    "Daily 06:30 Trigger": {
+      "main": [
+        [
+          {
+            "node": "1. Read L3 Daily Chronicle",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "1. Read L3 Daily Chronicle": {
+      "main": [
+        [
+          {
+            "node": "Has New L3 Entries?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has New L3 Entries?": {
+      "main": [
+        [
+          {
+            "node": "2. [REQUIRED] Distill L3 with External LLM (Replace Me)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip (No Episodes or Empty Ops)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "2. [REQUIRED] Distill L3 with External LLM (Replace Me)": {
+      "main": [
+        [
+          {
+            "node": "Has Non-Empty Ops?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Has Non-Empty Ops?": {
+      "main": [
+        [
+          {
+            "node": "3. Submit Pending Dream Proposal (Human Gate)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Skip (No Episodes or Empty Ops)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "accordWorkflowStatus": "optional-schedule-skeleton",
+    "accordThinWrapperPolicy": "Requires an external LLM distillation node before submission. Empty ops are skipped; all mutations land in dream_proposals with autoApply=false for human approval."
+  }
+}

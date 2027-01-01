@@ -1,0 +1,12 @@
+{
+  "name": "accord",
+  "private": true,
+  "license": "Apache-2.0",
+  "packageManager": "pnpm@10.33.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @accord/web dev",
+    "check:web": "pnpm --filter @accord/web check",
+    "test:web": "pnpm --filter @accord/web test",
+    "build:web": "pnpm --filter @accord/web build"
+  }
+}

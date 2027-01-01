@@ -1,0 +1,26 @@
+# Accord
+
+> Agents have harnesses. Now humans need one.
+> The Human Harness — planner, shared project ledger, and team web wiki powered by a Blood-native v0.0.30 backend (3.2 MiB Linux x86_64 binary, AWS-LC/Argon2 C FFI via `crypto.awslc`), static React 19 SPA, and PostgreSQL 16+.
+
+## Core Pillars
+
+1. Human Harness: 10 Core Values -> Principles & Roles -> SMART Goals -> Weekly Focus -> ABC Daily Priorities & 10-min Plan | Do Timebox -> Daily Records. 100% usable with zero AI.
+2. Shared Project Ledger: One canonical ledger for humans, teammates, and multiple AI agents via Web UI, REST API, CLI hooks, and 9 MCP tools (`/api/mcp`). MCP tools (`wiki_write`, `accord_propose_dream`) and agent sync tokens stage proposed changes in the Approval Queue with before/after diffs, transactional apply, and one-click revert; human sessions can also edit directly.
+3. Zero-Maintenance LLM Wiki: 1-minute AI chat bootstrap + agent-assisted / MCP-driven L3 (immutable raw logs) -> L2 (project & people wiki) -> L1 (12,000-char soft budget briefing) layers with no built-in server LLM.
+4. Browser-Native 2-Pane + Collapsible Inspector Markdown Workspace: `[[wikilinks]]`, backlinks, knowledge graph, revision restore, `.md` ZIP ownership, per-project team permissions, Meta Astryx Neutral UI, and Blood v0.0.30 native backend.
+
+## Key Files
+
+- `README.md` / `README.ko.md`: Product overview and quick start (Docker Compose, prebuilt Linux x86_64 binary, and build from source).
+- `AGENTS.md`: Repository rules, commands, and 4-layer architecture map.
+- `intent.md`: Product philosophy, value-centered planning principles, and non-goals.
+- `ARCHITECTURE.md`: System architecture overview.
+- `openspec/specs/`: Formal feature specifications (OpenSpec 2.4.1).
+- `docs/architecture/*.d2`: System, ERD, and pipeline diagrams (D2 v0.12.1).
+- `server/`: Blood-native v0.0.30 backend (HTTP, PostgreSQL 16+, AWS-LC/Argon2 C FFI via `crypto.awslc`, ZIP, 9 MCP tools).
+- `web/`: React 19 + TypeScript + Vite web application (`@accord/web`).
+- `design/tokens.css`: Meta Astryx Neutral semantic design tokens.
+- `migrations/`: PostgreSQL 16+ SQL migrations (`0001`–`0003`, 3 clean files), applied atomically and idempotently via `scripts/migrate.sh`.
+- `scripts/accord-hook.sh`: Lightweight CLI hook for Claude Code / Codex sessions.
+- `workflows/accord-dreaming.n8n.json`: Optional n8n 3.7.9 schedule template for external LLM distillation.

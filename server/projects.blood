@@ -1,0 +1,1194 @@
+namespace accord_blood
+
+// ---------- 프로젝트 트리 · 프로젝트 · 단계 · 보드 · 백로그 · 달력 · 간트 · 작업 · 라벨 · 내 작업 · 알림함 ----------
+
+priv fn task_card_json_sql(alias: str) -> str {
+    "jsonb_build_object(
+        'id', ${alias}.id,
+        'key', case when ${alias}.number is not null and p_card.key <> '' then p_card.key || '-' || ${alias}.number else null end,
+        'number', ${alias}.number,
+        'title', ${alias}.title,
+        'status', ${alias}.status,
+        'stageId', ${alias}.stage_id,
+        'projectId', ${alias}.project_id,
+        'parentId', ${alias}.parent_id,
+        'position', ${alias}.position,
+        'version', ${alias}.version,
+        'roleId', ${alias}.role_id,
+        'roleColor', (select r.color from life_roles r where r.id = coalesce(${alias}.role_id, case when ${alias}.project_id is not null then project_role(${alias}.project_id) else null end)),
+        'urgency', ${alias}.urgency,
+        'startOn', ${alias}.start_on,
+        'dueOn', ${alias}.due_on,
+        'isMilestone', ${alias}.is_milestone,
+        'estimateMinutes', ${alias}.estimate_minutes,
+        'completedAt', ${alias}.completed_at,
+        'archivedAt', ${alias}.archived_at,
+        'labels', coalesce((select jsonb_agg(jsonb_build_object('id', l.id, 'name', l.name, 'color', l.color) order by l.position, l.name)
+                            from task_labels tl join labels l on l.id = tl.label_id where tl.task_id = ${alias}.id), '[]'::jsonb),
+        'assignees', coalesce((select jsonb_agg(jsonb_build_object('kind', 'user', 'userId', u.id, 'name', u.display_name) order by ta.created_at)
+                               from task_assignees ta join users u on u.id = ta.user_id where ta.task_id = ${alias}.id and ta.kind = 'user'), '[]'::jsonb),
+        'subtasks', jsonb_build_object(
+            'done', (select count(*) from tasks sub where sub.parent_id = ${alias}.id and sub.status = 'done'),
+            'total', (select count(*) from tasks sub where sub.parent_id = ${alias}.id and sub.status <> 'cancelled')
+        ),
+        'commentCount', (select count(*) from task_activity ac where ac.task_id = ${alias}.id and ac.kind = 'comment'),
+        'blockedBy', coalesce((select jsonb_agg(jsonb_build_object('id', bt.id, 'key', case when bt.number is not null and bp.key <> '' then bp.key || '-' || bt.number else null end, 'title', bt.title, 'status', bt.status))
+                               from task_relations tr join tasks bt on bt.id = tr.from_task_id left join projects bp on bp.id = bt.project_id
+                               where tr.to_task_id = ${alias}.id and tr.kind = 'blocks' and bt.status not in ('done','cancelled')), '[]'::jsonb)
+    )"
+}
+
+priv fn project_header_json(ws: WsCtx, id: str) -> Result<str, http.Response> needs { sql.Db } {
+    if ensure_project_access(ws, id) is .Err(r) { return .Err(r) }
+    let j_opt: Option<str> = db_json_opt(
+        "select jsonb_build_object(
+            'id', p.id, 'key', p.key, 'name', p.name, 'kind', p.kind, 'status', p.status,
+            'treeLevel', p.tree_level, 'wikiPage', p.wiki_page, 'visibility', p.visibility,
+            'summary', p.summary, 'parentId', p.parent_id, 'roleId', p.role_id,
+            'roleColor', (select r.color from life_roles r where r.id = project_role(p.id)),
+            'goal', case when p.goal_id is not null then (
+                select jsonb_build_object('id', g.id, 'title', g.title, 'progress',
+                    case when g.target_value is not null and g.target_value > 0 then least(1.0, greatest(0.0, coalesce(g.current_value, 0) / g.target_value)) else null end)
+                from goals g where g.id = p.goal_id
+            ) else null end,
+            'startOn', p.start_on, 'dueOn', p.due_on, 'archivedAt', p.archived_at,
+            'position', p.position, 'version', p.version,
+            'siblingCount', (select count(*) from projects s where s.workspace_id = p.workspace_id and s.kind = 'project' and s.archived_at is null and can_access_project($1::uuid, s.id, $3::uuid))
+         )::text as j from projects p where p.workspace_id = $1::uuid and p.id = $2::uuid",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    let .Some(j) = j_opt else { return .Err(err_resp(404u16, "not_found", "not found")) }
+    .Ok(j)
+}
+
+// ---------- 프로젝트 트리 (/api/project-tree) ----------
+
+@derive(sql.Row)
+priv struct FlatTreeNode {
+    pub ws_id: str,
+    pub id: str,
+    pub parent_id: Option<str>,
+    pub kind: str,
+    pub key: str,
+    pub name: str,
+    pub summary: str,
+    pub status: str,
+    pub role_id: Option<str>,
+    pub role_color: Option<str>,
+    pub goal_id: Option<str>,
+    pub due_on: Option<str>,
+    pub position: i64,
+    pub open_tasks: i64,
+    pub next_due_on: Option<str>,
+}
+
+priv fn build_tree_json(nodes: [FlatTreeNode], ws_id: str, parent_id: Option<str>, depth: u64) -> str {
+    if depth > 12u64 { return "[]" }
+    let parts: Vec<str> = []
+    for n in nodes {
+        if n.ws_id != ws_id { continue }
+        if n.parent_id != parent_id { continue }
+        let kids: str = build_tree_json(nodes, ws_id, .Some(n.id.clone()), depth + 1u64)
+        let role_id_j: str = if n.role_id is .Some(v) { std.json.encode(v) } else { "null" }
+        let role_col_j: str = if n.role_color is .Some(v) { std.json.encode(v) } else { "null" }
+        let goal_id_j: str = if n.goal_id is .Some(v) { std.json.encode(v) } else { "null" }
+        let due_j: str = if n.due_on is .Some(v) { std.json.encode(v) } else { "null" }
+        let next_due_j: str = if n.next_due_on is .Some(v) { std.json.encode(v) } else { "null" }
+        parts.push("{\"id\":${std.json.encode(n.id)},\"kind\":${std.json.encode(n.kind)},\"key\":${std.json.encode(n.key)},\"name\":${std.json.encode(n.name)},\"summary\":${std.json.encode(n.summary)},\"status\":${std.json.encode(n.status)},\"roleId\":${role_id_j},\"roleColor\":${role_col_j},\"goalId\":${goal_id_j},\"dueOn\":${due_j},\"position\":${n.position},\"progress\":null,\"openTasks\":${n.open_tasks},\"nextDueOn\":${next_due_j},\"children\":${kids}}")
+    }
+    "[${std.text.join(parts, ",")}]"
+}
+
+@derive(sql.Row)
+priv struct WsTreeInfo {
+    pub id: str,
+    pub slug: str,
+    pub name: str,
+    pub locked: bool,
+    pub roles_json: str,
+}
+
+pub fn handle_project_tree(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    let wss: Vec<WsTreeInfo> = sql.query_as<WsTreeInfo>(
+        "select w.id::text as id, w.slug, w.name, w.locked,
+            coalesce((select jsonb_agg(jsonb_build_object('id', r.id, 'name', r.name, 'color', r.color, 'position', r.position) order by r.position, r.name)
+                      from life_roles r where r.workspace_id = w.id and not r.archived), '[]'::jsonb)::text as roles_json
+         from workspaces w
+         join workspace_members m on m.workspace_id = w.id and m.user_id = $1::uuid
+         where ($2::uuid is null or w.id = $2::uuid)
+         order by w.position, w.created_at",
+        [sql.text(user.id), sql_opt_text(user.scoped_workspace_id)],
+    ) catch { e => return db_err_resp(e) }
+
+    let nodes: Vec<FlatTreeNode> = sql.query_as<FlatTreeNode>(
+        "select p.workspace_id::text as ws_id, p.id::text as id, p.parent_id::text as parent_id,
+            p.kind, p.key, p.name, p.summary, p.status, p.role_id::text as role_id,
+            (select r.color from life_roles r where r.id = project_role(p.id)) as role_color,
+            p.goal_id::text as goal_id, p.due_on::text as due_on, p.position::bigint as position,
+            (select count(*) from tasks t where t.workspace_id = p.workspace_id and t.project_id = p.id
+               and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled')) as open_tasks,
+            (select min(t.due_on)::text from tasks t where t.workspace_id = p.workspace_id and t.project_id = p.id
+               and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled') and t.due_on is not null) as next_due_on
+         from projects p
+         join workspace_members m on m.workspace_id = p.workspace_id and m.user_id = $1::uuid
+         join workspaces w on w.id = p.workspace_id
+         where not w.locked and p.archived_at is null and can_access_project(p.workspace_id, p.id, $1::uuid)
+           and ($2::uuid is null or p.workspace_id = $2::uuid)
+         order by p.position, p.name",
+        [sql.text(user.id), sql_opt_text(user.scoped_workspace_id)],
+    ) catch { e => return db_err_resp(e) }
+
+    let ws_parts: Vec<str> = []
+    for w in wss {
+        let tree_j: str = if w.locked { "[]" } else { build_tree_json(nodes, w.id, .None, 0u64) }
+        ws_parts.push("{\"id\":${std.json.encode(w.id)},\"slug\":${std.json.encode(w.slug)},\"name\":${std.json.encode(w.name)},\"locked\":${if w.locked { "true" } else { "false" }},\"roles\":${w.roles_json},\"nodes\":${tree_j}}")
+    }
+    json_resp(200u16, "{\"total\":${nodes.len()},\"workspaces\":[${std.text.join(ws_parts, ",")}]}")
+}
+
+pub fn handle_project_tree_reorder_roles(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_write_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let idx: i64 = 0i64
+    for item in j_val_list(body, "roles") {
+        let ws_id: str = j_str(item, "ws") ?? ""
+        let rid: str = j_str(item, "id") ?? ""
+        if is_uuid(ws_id) && is_uuid(rid) {
+            if user.scoped_workspace_id is .Some(sid) {
+                if sid != ws_id { continue }
+            }
+            let _ = sql.exec(
+                "update life_roles lr set position = $3::int
+                 from workspace_members wm
+                 where lr.workspace_id = $1::uuid and lr.id = $2::uuid
+                   and wm.workspace_id = lr.workspace_id and wm.user_id = $4::uuid",
+                [sql.text(ws_id), sql.text(rid), sql.int(idx), sql.text(user.id)],
+            ) catch { _ => 0i64 }
+            idx += 1i64
+        }
+    }
+    no_content_resp()
+}
+
+pub fn handle_projects_reorder(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let idx: i64 = 0i64
+    for pid in j_str_list(body, "ids") {
+        let _ = sql.exec("update projects set position = $3::int where workspace_id = $1::uuid and id = $2::uuid and can_access_project($1::uuid, id, $4::uuid)", [sql.text(ws.id), sql.text(pid), sql.int(idx), sql.text(ws.user_id)]) catch { _ => 0i64 }
+        idx += 1i64
+    }
+    no_content_resp()
+}
+
+// ---------- 프로젝트 CRUD · 공유 · 묶음 현황 · 단계 ----------
+
+pub fn handle_projects_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let all: bool = query_bool(query, "all")
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'parentId', parent_id, 'key', key, 'name', name, 'roleId', role_id,
+            'position', position, 'kind', kind, 'status', status, 'treeLevel', tree_level,
+            'visibility', visibility, 'summary', summary, 'goalId', goal_id,
+            'startOn', start_on, 'dueOn', due_on, 'archivedAt', archived_at, 'updatedAt', updated_at, 'version', version
+         ) order by position, name), '[]'::jsonb)::text as j
+         from projects where workspace_id = $1::uuid and ($2 or archived_at is null) and can_access_project($1::uuid, id, $3::uuid)",
+        [sql.text(ws.id), sql.bool(all), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_projects_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    let kind: str = j_str(body, "kind") ?? "project"
+    let key: str = (j_str(body, "key") ?? "").trim().clone()
+    if name.is_empty() { return err_resp(422u16, "invalid", "프로젝트 이름을 써 주세요") }
+    let parent_id_opt: Option<str> = j_str(body, "parentId")
+    if parent_id_opt is .Some(parent_id) {
+        if !parent_id.trim().is_empty() {
+            if ensure_project_access(ws, parent_id) is .Err(r) { return r }
+        }
+    }
+    let pid: str = db_str_opt(
+        "insert into projects (workspace_id, kind, key, name, parent_id, role_id, summary, status, tree_level, goal_id, start_on, due_on, position)
+         values ($1::uuid, $2, $3, $4, $5::uuid, $6::uuid, coalesce($7, ''), coalesce($8, 'active'), coalesce($9, 'project'), $10::uuid, $11::date, $12::date,
+                 (select coalesce(max(position), -1) + 1 from projects where workspace_id = $1::uuid))
+         returning id::text as v",
+        [
+            sql.text(ws.id), sql.text(kind), sql.text(key), sql.text(name),
+            sql_opt_text(j_str(body, "parentId")), sql_opt_text(j_str(body, "roleId")),
+            sql_opt_text(j_str(body, "summary")), sql_opt_text(j_str(body, "status")),
+            sql_opt_text(j_str(body, "treeLevel")), sql_opt_text(j_str(body, "goalId")),
+            sql_opt_text(j_str(body, "startOn")), sql_opt_text(j_str(body, "dueOn")),
+        ],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    match project_header_json(ws, pid) { .Ok(j) => json_resp(201u16, j), .Err(r) => r }
+}
+
+pub fn handle_project_show(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    match project_header_json(ws, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+pub fn handle_project_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    if j_str(body, "parentId") is .Some(parent_id) {
+        if !parent_id.trim().is_empty() {
+            if parent_id == id { return err_resp(422u16, "invalid", "Project cannot be its own parent") }
+            if ensure_project_access(ws, parent_id) is .Err(r) { return r }
+        }
+    }
+    let _ = sql.exec(
+        "update projects set
+            name = coalesce(nullif(trim($3), ''), name),
+            parent_id = case when $4 then $5::uuid else parent_id end,
+            role_id = case when $6 then $7::uuid else role_id end,
+            summary = coalesce($8, summary),
+            status = coalesce($9, status),
+            tree_level = coalesce($10, tree_level),
+            goal_id = case when $11 then $12::uuid else goal_id end,
+            start_on = case when $13 then $14::date else start_on end,
+            due_on = case when $15 then $16::date else due_on end,
+            archived_at = case when $17 is true then coalesce(archived_at, now()) when $17 is false then null else archived_at end,
+            updated_at = now(), version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid",
+        [
+            sql.text(ws.id), sql.text(id),
+            sql_opt_text(j_str(body, "name")),
+            sql.bool(j_has(body, "parentId")), sql_opt_text(j_str(body, "parentId")),
+            sql.bool(j_has(body, "roleId")), sql_opt_text(j_str(body, "roleId")),
+            sql_opt_text(j_str(body, "summary")), sql_opt_text(j_str(body, "status")),
+            sql_opt_text(j_str(body, "treeLevel")),
+            sql.bool(j_has(body, "goalId")), sql_opt_text(j_str(body, "goalId")),
+            sql.bool(j_has(body, "startOn")), sql_opt_text(j_str(body, "startOn")),
+            sql.bool(j_has(body, "dueOn")), sql_opt_text(j_str(body, "dueOn")),
+            sql_opt_bool(j_bool(body, "archived")),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    match project_header_json(ws, id) { .Ok(j) => json_resp(200u16, j), .Err(r) => r }
+}
+
+pub fn handle_project_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let _ = sql.exec("delete from projects where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_project_sharing_get(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'visibility', p.visibility,
+            'canManage', exists(select 1 from workspace_members wm where wm.workspace_id = $1::uuid and wm.user_id = $3::uuid and wm.role = 'owner'),
+            'members', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'userId', u.id, 'name', u.display_name, 'email', u.email, 'workspaceRole', wm.role,
+                    'hasAccess', p.visibility = 'workspace' or wm.role = 'owner' or exists(select 1 from project_members pm where pm.project_id = p.id and pm.user_id = u.id)
+                ) order by (wm.role = 'owner') desc, u.display_name)
+                from workspace_members wm join users u on u.id = wm.user_id where wm.workspace_id = $1::uuid
+            ), '[]'::jsonb)
+         )::text as j from projects p where p.workspace_id = $1::uuid and p.id = $2::uuid",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_project_sharing_put(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let vis: str = j_str(body, "visibility") ?? "workspace"
+    let _ = sql.exec("update projects set visibility = $3, version = version + 1 where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id), sql.text(vis)]) catch { e => return db_err_resp(e) }
+    let _ = sql.exec("delete from project_members where project_id = $1::uuid", [sql.text(id)]) catch { _ => 0i64 }
+    if vis == "members" {
+        for mid in j_str_list(body, "memberIds") {
+            let _ = sql.exec("insert into project_members (workspace_id, project_id, user_id) values ($1::uuid, $2::uuid, $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(id), sql.text(mid)]) catch { _ => 0i64 }
+        }
+    }
+    handle_project_sharing_get(req, slug, id)
+}
+
+pub fn handle_project_overview(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let proj_j: str = match project_header_json(ws, id) { .Ok(j) => j, .Err(r) => return r }
+    let j: str = db_json_one(
+        "with recursive desc_p(id) as (
+            select $2::uuid
+            union all
+            select p.id from projects p join desc_p d on p.parent_id = d.id where p.workspace_id = $1::uuid and p.archived_at is null and can_access_project($1::uuid, p.id, $3::uuid)
+         )
+         select jsonb_build_object(
+            'project', $4::jsonb,
+            'path', '[]'::jsonb,
+            'memberCount', (select count(*) from workspace_members where workspace_id = $1::uuid),
+            'metrics', jsonb_build_object(
+                'openTasks', (select count(*) from tasks t where t.workspace_id = $1::uuid and t.project_id in (select id from desc_p) and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled')),
+                'dueThisWeek', (select count(*) from tasks t where t.workspace_id = $1::uuid and t.project_id in (select id from desc_p) and t.archived_at is null and t.status not in ('done','cancelled') and t.due_on between current_date and current_date + 7),
+                'weekPlannedMinutes', 0,
+                'blockedTasks', (select count(*) from tasks t where t.workspace_id = $1::uuid and t.project_id in (select id from desc_p) and t.status = 'blocked'),
+                'blockedSample', null,
+                'lastUpdate', null
+            ),
+            'children', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'id', c.id, 'kind', c.kind, 'key', c.key, 'name', c.name, 'summary', c.summary, 'status', c.status,
+                    'openTasks', (select count(*) from tasks t where t.project_id = c.id and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled')),
+                    'nextTask', (select jsonb_build_object('id', t.id, 'key', null, 'title', t.title) from tasks t where t.project_id = c.id and t.archived_at is null and t.status not in ('done','cancelled') order by t.due_on nulls last, t.position limit 1),
+                    'nextDueOn', (select min(t.due_on) from tasks t where t.project_id = c.id and t.archived_at is null and t.status not in ('done','cancelled') and t.due_on is not null)
+                ) order by c.position, c.name)
+                from projects c where c.workspace_id = $1::uuid and c.parent_id = $2::uuid and c.archived_at is null and can_access_project($1::uuid, c.id, $3::uuid)
+            ), '[]'::jsonb)
+         )::text as j",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id), sql.text(proj_j)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_project_stages_list(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', s.id, 'projectId', s.project_id, 'name', s.name, 'hint', s.hint, 'color', s.color,
+            'wipLimit', s.wip_limit, 'countsAsDone', s.counts_as_done, 'position', s.position, 'version', s.version,
+            'count', (select count(*) from tasks t where t.stage_id = s.id and t.archived_at is null and t.parent_id is null)
+         ) order by s.position), '[]'::jsonb)::text as j
+         from project_stages s where s.project_id = $1::uuid",
+        [sql.text(id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_project_stages_create(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    if name.is_empty() { return err_resp(422u16, "invalid", "단계 이름을 써 주세요") }
+    let j: str = db_json_one(
+        "insert into project_stages (workspace_id, project_id, name, hint, color, wip_limit, counts_as_done, position)
+         values ($1::uuid, $2::uuid, $3, coalesce($4, ''), coalesce($5, '#6b6961'), $6::int, coalesce($7, false),
+                 (select coalesce(max(position), -1) + 1 from project_stages where project_id = $2::uuid))
+         returning jsonb_build_object('id', id, 'projectId', project_id, 'name', name, 'hint', hint, 'color', color, 'wipLimit', wip_limit, 'countsAsDone', counts_as_done, 'position', position, 'version', version, 'count', 0)::text as j",
+        [sql.text(ws.id), sql.text(id), sql.text(name), sql_opt_text(j_str(body, "hint")), sql_opt_text(j_str(body, "color")), sql_opt_int(j_int(body, "wipLimit")), sql_opt_bool(j_bool(body, "countsAsDone"))],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_project_stages_reorder(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let idx: i64 = 0i64
+    for sid in j_str_list(body, "ids") {
+        let _ = sql.exec("update project_stages set position = $3::int where project_id = $1::uuid and id = $2::uuid", [sql.text(id), sql.text(sid), sql.int(idx)]) catch { _ => 0i64 }
+        idx += 1i64
+    }
+    no_content_resp()
+}
+
+pub fn handle_stage_patch(req: http.Request, slug: str, sid: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let pid_opt: Option<str> = db_str_opt("select project_id::text as v from project_stages where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(sid)]) catch { e => return db_err_resp(e) }
+    let .Some(pid) = pid_opt else { return err_resp(404u16, "not_found", "not found") }
+    if ensure_project_access(ws, pid) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update project_stages set
+            name = coalesce(nullif(trim($3), ''), name),
+            hint = coalesce($4, hint), color = coalesce($5, color),
+            wip_limit = case when $6 then $7::int else wip_limit end,
+            counts_as_done = coalesce($8, counts_as_done),
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object('id', id, 'projectId', project_id, 'name', name, 'hint', hint, 'color', color, 'wipLimit', wip_limit, 'countsAsDone', counts_as_done, 'position', position, 'version', version, 'count', 0)::text as j",
+        [sql.text(ws.id), sql.text(sid), sql_opt_text(j_str(body, "name")), sql_opt_text(j_str(body, "hint")), sql_opt_text(j_str(body, "color")), sql.bool(j_has(body, "wipLimit")), sql_opt_int(j_int(body, "wipLimit")), sql_opt_bool(j_bool(body, "countsAsDone"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_stage_delete(req: http.Request, slug: str, sid: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let pid_opt: Option<str> = db_str_opt("select project_id::text as v from project_stages where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(sid)]) catch { e => return db_err_resp(e) }
+    let .Some(pid) = pid_opt else { return err_resp(404u16, "not_found", "not found") }
+    if ensure_project_access(ws, pid) is .Err(r) { return r }
+    if query_param(query, "moveTo") is .Some(target_sid) {
+        if is_uuid(target_sid) && target_sid != sid {
+            let valid_target: Option<str> = db_str_opt("select id::text as v from project_stages where workspace_id = $1::uuid and project_id = $2::uuid and id = $3::uuid", [sql.text(ws.id), sql.text(pid), sql.text(target_sid)]) catch { e => return db_err_resp(e) }
+            if valid_target.is_none() { return err_resp(422u16, "invalid", "이동 대상 단계가 올바르지 않아요") }
+            let _ = sql.exec("update tasks set stage_id = $3::uuid, updated_at = now(), version = version + 1 where workspace_id = $1::uuid and stage_id = $2::uuid", [sql.text(ws.id), sql.text(sid), sql.text(target_sid)]) catch { e => return db_err_resp(e) }
+        }
+    }
+    let _ = sql.exec("delete from project_stages where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(sid)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+// ---------- 보드 · 백로그 · 달력 · 간트 ----------
+
+pub fn handle_project_board(req: http.Request, slug: str, id: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let proj_j: str = match project_header_json(ws, id) { .Ok(j) => j, .Err(r) => return r }
+    let inc_cancelled: bool = query_bool(query, "includeCancelled")
+    let inc_archived: bool = query_bool(query, "includeArchived")
+    let assignee_f: Option<str> = query_param(query, "assignee")
+    let label_f: Option<str> = query_param(query, "labelId")
+    let eff_assignee: Option<str> = if assignee_f == .Some("me") { .Some(ws.user_id.clone()) } else { assignee_f }
+    let card_sql: str = task_card_json_sql("t")
+    let q: str = "select jsonb_build_object(
+        'project', $3::jsonb,
+        'stages', coalesce((
+            select jsonb_agg(jsonb_build_object(
+                'id', s.id, 'projectId', s.project_id, 'name', s.name, 'hint', s.hint, 'color', s.color,
+                'wipLimit', s.wip_limit, 'countsAsDone', s.counts_as_done, 'position', s.position, 'version', s.version,
+                'count', (select count(*) from tasks t where t.stage_id = s.id and t.parent_id is null and ($4 or t.status <> 'cancelled') and ($5 or t.archived_at is null)),
+                'overLimit', s.wip_limit is not null and (select count(*) from tasks t where t.stage_id = s.id and t.parent_id is null and t.archived_at is null and t.status <> 'cancelled') > s.wip_limit,
+                'tasks', coalesce((
+                    select jsonb_agg(${card_sql} order by t.position, t.created_at)
+                    from tasks t left join projects p_card on p_card.id = t.project_id
+                    where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.stage_id = s.id and t.parent_id is null
+                      and ($4 or t.status <> 'cancelled')
+                      and ($5 or t.archived_at is null)
+                      and ($6::uuid is null or exists(select 1 from task_assignees ta where ta.task_id = t.id and ta.user_id = $6::uuid))
+                      and ($7::uuid is null or exists(select 1 from task_labels tl where tl.task_id = t.id and tl.label_id = $7::uuid))
+                ), '[]'::jsonb)
+            ) order by s.position)
+            from project_stages s where s.project_id = $2::uuid
+        ), '[]'::jsonb)
+    )::text as j"
+    let j: str = db_json_one(q, [sql.text(ws.id), sql.text(id), sql.text(proj_j), sql.bool(inc_cancelled), sql.bool(inc_archived), sql_opt_text(eff_assignee), sql_opt_text(label_f)]) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_project_backlog(req: http.Request, slug: str, id: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let from_d: Option<str> = query_param(query, "from")
+    let card_sql: str = task_card_json_sql("t")
+    let q: str = "with w as (select coalesce($3::date, current_date) as f, coalesce($3::date, current_date) + 13 as t_end)
+    select jsonb_build_object(
+        'window', jsonb_build_object(
+            'from', (select f from w), 'to', (select t_end from w),
+            'count', (select count(*) from tasks t, w where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled') and (t.due_on between w.f and w.t_end or t.start_on between w.f and w.t_end)),
+            'estimateMinutes', coalesce((select sum(coalesce(t.estimate_minutes, 0)) from tasks t, w where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled') and (t.due_on between w.f and w.t_end or t.start_on between w.f and w.t_end)), 0)::int,
+            'availableMinutes', 2400,
+            'overMinutes', 0
+        ),
+        'scheduled', coalesce((
+            select jsonb_agg(${card_sql} order by t.due_on nulls last, t.position)
+            from tasks t left join projects p_card on p_card.id = t.project_id, w
+            where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled')
+              and (t.due_on between w.f and w.t_end or t.start_on between w.f and w.t_end)
+        ), '[]'::jsonb),
+        'backlog', coalesce((
+            select jsonb_agg(${card_sql} order by t.position, t.created_at)
+            from tasks t left join projects p_card on p_card.id = t.project_id, w
+            where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null and t.status not in ('done','cancelled')
+              and not (coalesce(t.due_on between w.f and w.t_end, false) or coalesce(t.start_on between w.f and w.t_end, false))
+        ), '[]'::jsonb)
+    )::text as j"
+    let j: str = db_json_one(q, [sql.text(ws.id), sql.text(id), sql_opt_text(from_d)]) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_project_calendar(req: http.Request, slug: str, id: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let from_d: Option<str> = query_param(query, "from")
+    let to_d: Option<str> = query_param(query, "to")
+    let j: str = db_json_one(
+        "select jsonb_build_object('bars', coalesce((
+            select jsonb_agg(jsonb_build_object(
+                'taskId', t.id,
+                'key', case when t.number is not null and p.key <> '' then p.key || '-' || t.number else null end,
+                'title', t.title,
+                'roleColor', (select r.color from life_roles r where r.id = coalesce(t.role_id, project_role(p.id))),
+                'startOn', t.start_on, 'endOn', t.due_on, 'dueOn', t.due_on,
+                'done', t.status = 'done', 'isMilestone', t.is_milestone
+            ) order by coalesce(t.start_on, t.due_on), t.position)
+            from tasks t join projects p on p.id = t.project_id
+            where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null
+              and (t.start_on is not null or t.due_on is not null)
+              and ($3::date is null or coalesce(t.due_on, t.start_on) >= $3::date)
+              and ($4::date is null or coalesce(t.start_on, t.due_on) <= $4::date)
+        ), '[]'::jsonb))::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(from_d), sql_opt_text(to_d)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_project_gantt(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_project_access(ws, id) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'rows', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'taskId', t.id,
+                    'key', case when t.number is not null and p.key <> '' then p.key || '-' || t.number else null end,
+                    'title', t.title,
+                    'roleColor', (select r.color from life_roles r where r.id = coalesce(t.role_id, project_role(p.id))),
+                    'startOn', t.start_on, 'dueOn', t.due_on,
+                    'progress', case when t.status = 'done' then 1.0 else 0.0 end,
+                    'isMilestone', t.is_milestone, 'done', t.status = 'done', 'position', t.position
+                ) order by coalesce(t.start_on, t.due_on), t.position)
+                from tasks t join projects p on p.id = t.project_id
+                where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null
+                  and (t.start_on is not null or t.due_on is not null)
+            ), '[]'::jsonb),
+            'dependencies', coalesce((
+                select jsonb_agg(jsonb_build_object('id', r.id, 'fromTaskId', r.from_task_id, 'toTaskId', r.to_task_id, 'kind', r.kind, 'late', false))
+                from task_relations r join tasks tf on tf.id = r.from_task_id
+                where tf.workspace_id = $1::uuid and tf.project_id = $2::uuid and r.kind = 'blocks'
+            ), '[]'::jsonb),
+            'undatedCount', (select count(*) from tasks t where t.workspace_id = $1::uuid and t.project_id = $2::uuid and t.archived_at is null and t.parent_id is null and t.start_on is null and t.due_on is null)
+         )::text as j",
+        [sql.text(ws.id), sql.text(id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+// ---------- 작업 CRUD · 상세 · 이동 · 활동 · 댓글 · 관계 ----------
+
+priv fn task_row_json_sql(a: str) -> str {
+    "jsonb_build_object(
+        'id', ${a}.id, 'projectId', ${a}.project_id, 'number', ${a}.number, 'title', ${a}.title,
+        'description', ${a}.description, 'status', ${a}.status,
+        'priorityLetter', ${a}.priority_letter, 'priorityNumber', ${a}.priority_number,
+        'plannedOn', ${a}.planned_on, 'dueOn', ${a}.due_on, 'roleId', ${a}.role_id,
+        'position', ${a}.position, 'completedAt', ${a}.completed_at, 'major', ${a}.major,
+        'goalId', ${a}.goal_id, 'carryCount', ${a}.carry_count, 'delegatedTo', ${a}.delegated_to,
+        'statusReason', ${a}.status_reason, 'followUpOn', ${a}.follow_up_on,
+        'recurrence', ${a}.recurrence, 'recurrenceUntil', ${a}.recurrence_until,
+        'stageId', ${a}.stage_id, 'urgency', ${a}.urgency, 'startOn', ${a}.start_on,
+        'estimateMinutes', ${a}.estimate_minutes, 'isMilestone', ${a}.is_milestone,
+        'parentId', ${a}.parent_id, 'originTaskId', ${a}.origin_task_id, 'createdBy', ${a}.created_by,
+        'archivedAt', ${a}.archived_at, 'createdAt', ${a}.created_at, 'updatedAt', ${a}.updated_at, 'version', ${a}.version
+    )"
+}
+
+pub fn handle_tasks_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let planned_on: Option<str> = query_param(query, "plannedOn")
+    let from_d: Option<str> = query_param(query, "from")
+    let to_d: Option<str> = query_param(query, "to")
+    let before_d: Option<str> = if query_param(query, "carryBefore") is .Some(v) { .Some(v) } else { query_param(query, "before") }
+    let status_q: Option<str> = query_param(query, "status")
+    let project_q: Option<str> = query_param(query, "projectId")
+    let major_only: bool = query_bool(query, "major")
+    let unscheduled: bool = query_bool(query, "unscheduled")
+    let row_sql: str = task_row_json_sql("t")
+    let q: str = "select coalesce(jsonb_agg(${row_sql} order by t.priority_letter nulls last, t.priority_number nulls last, t.position, t.created_at), '[]'::jsonb)::text as j
+     from tasks t
+     where t.workspace_id = $1::uuid and t.archived_at is null and t.parent_id is null
+       and (t.project_id is null or can_access_project($1::uuid, t.project_id, $2::uuid))
+       and ($3::date is null or t.planned_on = $3::date)
+       and ($4::date is null or t.planned_on >= $4::date)
+       and ($5::date is null or t.planned_on <= $5::date)
+       and ($6::date is null or (t.planned_on < $6::date and t.status in ('open','in_progress','blocked')))
+       and ($7::text is null or ($7 = 'open' and t.status not in ('done','cancelled')) or ($7 = 'closed' and t.status in ('done','cancelled')) or t.status = $7)
+       and ($8::uuid is null or t.project_id = $8::uuid)
+       and (not $9 or t.major = true or t.planned_on is null)
+       and (not $10 or t.planned_on is null)"
+    let j: str = db_json_one(q, [
+        sql.text(ws.id), sql.text(ws.user_id),
+        sql_opt_text(planned_on), sql_opt_text(from_d), sql_opt_text(to_d), sql_opt_text(before_d),
+        sql_opt_text(status_q), sql_opt_text(project_q), sql.bool(major_only), sql.bool(unscheduled),
+    ]) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_tasks_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let title: str = (j_str(body, "title") ?? "").trim().clone()
+    if title.is_empty() { return err_resp(422u16, "invalid", "할 일 제목을 써 주세요") }
+    let proj_id: Option<str> = j_str(body, "projectId")
+    if proj_id is .Some(pid) {
+        if ensure_project_access(ws, pid) is .Err(r) { return r }
+    }
+    let parent_tid_opt: Option<str> = j_str(body, "parentId")
+    if parent_tid_opt is .Some(ptid) {
+        if !ptid.trim().is_empty() {
+            if ensure_task_access(ws, ptid) is .Err(r) { return r }
+        }
+    }
+    let stage_id: Option<str> = j_str(body, "stageId")
+    if stage_id is .Some(sid) {
+        if !sid.trim().is_empty() {
+            let .Some(pid) = proj_id else { return err_resp(422u16, "invalid", "stageId requires projectId") }
+            if !is_uuid(sid) { return err_resp(422u16, "invalid", "Invalid stageId") }
+            let ok_stage: bool = db_bool_one(
+                "select exists(select 1 from project_stages where workspace_id = $1::uuid and project_id = $2::uuid and id = $3::uuid) as v",
+                [sql.text(ws.id), sql.text(pid), sql.text(sid)],
+            ) catch { e => return db_err_resp(e) }
+            if !ok_stage { return err_resp(422u16, "invalid", "Stage does not belong to project") }
+        }
+    }
+    let status: str = j_str(body, "status") ?? "open"
+    let row_sql: str = task_row_json_sql("t")
+    let q: str = "with num as (
+        update projects set next_number = next_number + 1 where id = $2::uuid and workspace_id = $1::uuid returning next_number - 1 as n
+    ), ins as (
+        insert into tasks (workspace_id, project_id, number, title, description, status, priority_letter, priority_number,
+            planned_on, due_on, start_on, role_id, major, goal_id, stage_id, urgency, estimate_minutes, is_milestone,
+            parent_id, delegated_to, status_reason, follow_up_on, recurrence, recurrence_until, created_by)
+        values (
+            $1::uuid, $2::uuid, (select n from num), $3, coalesce($4, ''), $5, $6, $7::smallint,
+            $8::date, $9::date, $10::date, $11::uuid, coalesce($12, false), $13::uuid,
+            coalesce($14::uuid, (select s.id from project_stages s where s.project_id = $2::uuid order by s.position limit 1)),
+            $15::smallint, $16::int, coalesce($17, false), $18::uuid,
+            coalesce($19, ''), coalesce($20, ''), $21::date, $22, $23::date, $24::uuid
+        ) returning *
+    ) select ${row_sql}::text as j from ins t"
+    let j: str = db_json_one(q, [
+        sql.text(ws.id), sql_opt_text(proj_id), sql.text(title), sql_opt_text(j_str(body, "description")),
+        sql.text(status), sql_opt_text(j_str(body, "priorityLetter")), sql_opt_int(j_int(body, "priorityNumber")),
+        sql_opt_text(j_str(body, "plannedOn")), sql_opt_text(j_str(body, "dueOn")), sql_opt_text(j_str(body, "startOn")),
+        sql_opt_text(j_str(body, "roleId")), sql_opt_bool(j_bool(body, "major")), sql_opt_text(j_str(body, "goalId")),
+        sql_opt_text(stage_id), sql_opt_int(j_int(body, "urgency")), sql_opt_int(j_int(body, "estimateMinutes")),
+        sql_opt_bool(j_bool(body, "isMilestone")), sql_opt_text(j_str(body, "parentId")),
+        sql_opt_text(j_str(body, "delegatedTo")), sql_opt_text(j_str(body, "statusReason")),
+        sql_opt_text(j_str(body, "followUpOn")), sql_opt_text(j_str(body, "recurrence")),
+        sql_opt_text(j_str(body, "recurrenceUntil")), sql.text(ws.user_id),
+    ]) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_task_detail(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let j_opt: Option<str> = db_json_opt(
+        "select jsonb_build_object(
+            'id', t.id,
+            'key', case when t.number is not null and p.key <> '' then p.key || '-' || t.number else null end,
+            'number', t.number, 'title', t.title, 'description', t.description, 'status', t.status,
+            'stageId', t.stage_id, 'projectId', t.project_id, 'parentId', t.parent_id,
+            'position', t.position, 'version', t.version, 'roleId', t.role_id,
+            'roleColor', (select r.color from life_roles r where r.id = coalesce(t.role_id, case when t.project_id is not null then project_role(t.project_id) else null end)),
+            'urgency', t.urgency, 'startOn', t.start_on, 'dueOn', t.due_on, 'plannedOn', t.planned_on,
+            'priorityLetter', t.priority_letter, 'priorityNumber', t.priority_number, 'major', t.major,
+            'carryCount', t.carry_count, 'delegatedTo', t.delegated_to, 'statusReason', t.status_reason,
+            'followUpOn', t.follow_up_on, 'recurrence', t.recurrence, 'recurrenceUntil', t.recurrence_until,
+            'goalId', t.goal_id, 'originTaskId', t.origin_task_id, 'isMilestone', t.is_milestone,
+            'estimateMinutes', t.estimate_minutes, 'createdAt', t.created_at, 'updatedAt', t.updated_at,
+            'completedAt', t.completed_at, 'archivedAt', t.archived_at,
+            'createdBy', case when t.created_by is not null then (select jsonb_build_object('userId', u.id, 'name', u.display_name) from users u where u.id = t.created_by) else null end,
+            'project', case when p.id is not null then jsonb_build_object('id', p.id, 'key', p.key, 'name', p.name) else null end,
+            'path', '[]'::jsonb,
+            'stage', case when s.id is not null then jsonb_build_object('id', s.id, 'name', s.name, 'color', s.color, 'countsAsDone', s.counts_as_done) else null end,
+            'goal', case when t.goal_id is not null then (select jsonb_build_object('id', g.id, 'title', g.title, 'progress', null) from goals g where g.id = t.goal_id) else null end,
+            'parent', case when t.parent_id is not null then (select jsonb_build_object('id', pt.id, 'key', null, 'title', pt.title, 'status', pt.status) from tasks pt where pt.id = t.parent_id and (pt.project_id is null or can_access_project($1::uuid, pt.project_id, $3::uuid))) else null end,
+            'labels', coalesce((select jsonb_agg(jsonb_build_object('id', l.id, 'name', l.name, 'color', l.color)) from task_labels tl join labels l on l.id = tl.label_id where tl.task_id = t.id and (l.project_id is null or can_access_project($1::uuid, l.project_id, $3::uuid))), '[]'::jsonb),
+            'assignees', coalesce((select jsonb_agg(jsonb_build_object('kind', 'user', 'userId', u.id, 'name', u.display_name)) from task_assignees ta join users u on u.id = ta.user_id where ta.task_id = t.id and ta.kind = 'user'), '[]'::jsonb),
+            'subtasks', coalesce((select jsonb_agg(jsonb_build_object('id', st.id, 'key', null, 'title', st.title, 'status', st.status, 'stageId', st.stage_id, 'assignees', '[]'::jsonb, 'position', st.position, 'version', st.version) order by st.position) from tasks st where st.parent_id = t.id and (st.project_id is null or can_access_project($1::uuid, st.project_id, $3::uuid))), '[]'::jsonb),
+            'subtaskCounts', jsonb_build_object('done', (select count(*) from tasks st where st.parent_id = t.id and st.status = 'done' and (st.project_id is null or can_access_project($1::uuid, st.project_id, $3::uuid))), 'total', (select count(*) from tasks st where st.parent_id = t.id and st.status <> 'cancelled' and (st.project_id is null or can_access_project($1::uuid, st.project_id, $3::uuid)))),
+            'commentCount', (select count(*) from task_activity ac where ac.task_id = t.id and ac.kind = 'comment'),
+            'blockedBy', '[]'::jsonb,
+            'relations', jsonb_build_object(
+                'blocking', coalesce((select jsonb_agg(jsonb_build_object('relationId', tr.id, 'note', tr.note, 'task', jsonb_build_object('id', tt.id, 'key', null, 'title', tt.title, 'status', tt.status))) from task_relations tr join tasks tt on tt.id = tr.to_task_id where tr.from_task_id = t.id and (tt.project_id is null or can_access_project($1::uuid, tt.project_id, $3::uuid))), '[]'::jsonb),
+                'blockedBy', coalesce((select jsonb_agg(jsonb_build_object('relationId', tr.id, 'note', tr.note, 'task', jsonb_build_object('id', ft.id, 'key', null, 'title', ft.title, 'status', ft.status))) from task_relations tr join tasks ft on ft.id = tr.from_task_id where tr.to_task_id = t.id and (ft.project_id is null or can_access_project($1::uuid, ft.project_id, $3::uuid))), '[]'::jsonb)
+            ),
+            'onDay', case when t.planned_on is not null then jsonb_build_object('taskId', t.id, 'plannedOn', t.planned_on) else null end,
+            'activity', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'id', ac.id, 'taskId', ac.task_id, 'kind', ac.kind,
+                    'actor', jsonb_build_object('kind', case when ac.actor_kind = 'user' then 'user' else 'system' end, 'userId', ac.actor_user_id, 'name', coalesce((select u.display_name from users u where u.id = ac.actor_user_id), '시스템')),
+                    'body', ac.body, 'change', ac.change, 'mentions', jsonb_build_object('userIds', to_jsonb(ac.mention_user_ids)),
+                    'createdAt', ac.created_at, 'editedAt', ac.edited_at, 'version', ac.version
+                ) order by ac.created_at desc)
+                from (select * from task_activity where task_id = t.id order by created_at desc limit 40) ac
+            ), '[]'::jsonb),
+            'activityHasMore', false
+         )::text as j
+         from tasks t
+         left join projects p on p.id = t.project_id
+         left join project_stages s on s.id = t.stage_id
+         where t.workspace_id = $1::uuid and t.id = $2::uuid",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_task_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    if j_has(body, "stageId") {
+        if j_str(body, "stageId") is .Some(sid) {
+            if !sid.trim().is_empty() {
+                if !is_uuid(sid) { return err_resp(422u16, "invalid", "Invalid stageId") }
+                let ok_stage: bool = db_bool_one(
+                    "select exists(
+                        select 1 from project_stages s
+                        join tasks t on t.workspace_id = $1::uuid and t.id = $2::uuid
+                        where s.workspace_id = $1::uuid and s.project_id = t.project_id and s.id = $3::uuid
+                    ) as v",
+                    [sql.text(ws.id), sql.text(id), sql.text(sid)],
+                ) catch { e => return db_err_resp(e) }
+                if !ok_stage { return err_resp(422u16, "invalid", "Stage does not belong to task project") }
+            }
+        }
+    }
+    let status_opt: Option<str> = j_str(body, "status")
+    let row_sql: str = task_row_json_sql("t")
+    let q: str = "update tasks t set
+        title = coalesce(nullif(trim($3), ''), t.title),
+        description = coalesce($4, t.description),
+        status = coalesce($5, t.status),
+        completed_at = case when $5 = 'done' then coalesce(t.completed_at, now()) when $5 is not null then null else t.completed_at end,
+        priority_letter = case when $6 then $7 else t.priority_letter end,
+        priority_number = case when $8 then $9::smallint else t.priority_number end,
+        carry_count = case when $10 and $11::date is not null and t.planned_on is not null and $11::date > t.planned_on then t.carry_count + 1 else t.carry_count end,
+        planned_on = case when $10 then $11::date else t.planned_on end,
+        due_on = case when $12 then $13::date else t.due_on end,
+        start_on = case when $14 then $15::date else t.start_on end,
+        role_id = case when $16 then $17::uuid else t.role_id end,
+        stage_id = case when $18 then $19::uuid else t.stage_id end,
+        urgency = case when $20 then $21::smallint else t.urgency end,
+        estimate_minutes = case when $22 then $23::int else t.estimate_minutes end,
+        is_milestone = coalesce($24, t.is_milestone),
+        major = coalesce($25, t.major),
+        delegated_to = coalesce($26, t.delegated_to),
+        status_reason = coalesce($27, t.status_reason),
+        follow_up_on = case when $28 then $29::date else t.follow_up_on end,
+        archived_at = case when $30 is true then coalesce(t.archived_at, now()) when $30 is false then null else t.archived_at end,
+        updated_at = now(), version = t.version + 1
+     where t.workspace_id = $1::uuid and t.id = $2::uuid
+     returning ${row_sql}::text as j"
+    let j_opt: Option<str> = db_json_opt(q, [
+        sql.text(ws.id), sql.text(id),
+        sql_opt_text(j_str(body, "title")), sql_opt_text(j_str(body, "description")), sql_opt_text(status_opt),
+        sql.bool(j_has(body, "priorityLetter")), sql_opt_text(j_str(body, "priorityLetter")),
+        sql.bool(j_has(body, "priorityNumber")), sql_opt_int(j_int(body, "priorityNumber")),
+        sql.bool(j_has(body, "plannedOn")), sql_opt_text(j_str(body, "plannedOn")),
+        sql.bool(j_has(body, "dueOn")), sql_opt_text(j_str(body, "dueOn")),
+        sql.bool(j_has(body, "startOn")), sql_opt_text(j_str(body, "startOn")),
+        sql.bool(j_has(body, "roleId")), sql_opt_text(j_str(body, "roleId")),
+        sql.bool(j_has(body, "stageId")), sql_opt_text(j_str(body, "stageId")),
+        sql.bool(j_has(body, "urgency")), sql_opt_int(j_int(body, "urgency")),
+        sql.bool(j_has(body, "estimateMinutes")), sql_opt_int(j_int(body, "estimateMinutes")),
+        sql_opt_bool(j_bool(body, "isMilestone")), sql_opt_bool(j_bool(body, "major")),
+        sql_opt_text(j_str(body, "delegatedTo")), sql_opt_text(j_str(body, "statusReason")),
+        sql.bool(j_has(body, "followUpOn")), sql_opt_text(j_str(body, "followUpOn")),
+        sql_opt_bool(j_bool(body, "archived")),
+    ]) catch { e => return db_err_resp(e) }
+    if j_has(body, "labelIds") {
+        let _ = sql.exec("delete from task_labels where task_id = $1::uuid", [sql.text(id)]) catch { _ => 0i64 }
+        for lid in j_str_list(body, "labelIds") {
+            if !is_uuid(lid) { continue }
+            let _ = sql.exec(
+                "insert into task_labels (workspace_id, task_id, label_id)
+                 select $1::uuid, $2::uuid, l.id from labels l
+                 where l.workspace_id = $1::uuid and l.id = $3::uuid
+                   and (l.project_id is null or can_access_project($1::uuid, l.project_id, $4::uuid))
+                 on conflict do nothing",
+                [sql.text(ws.id), sql.text(id), sql.text(lid), sql.text(ws.user_id)],
+            ) catch { _ => 0i64 }
+        }
+    }
+    if j_has(body, "assignees") {
+        let _ = sql.exec("delete from task_assignees where task_id = $1::uuid", [sql.text(id)]) catch { _ => 0i64 }
+        for item in j_val_list(body, "assignees") {
+            if j_str(item, "userId") is .Some(uid) {
+                let _ = sql.exec("insert into task_assignees (workspace_id, task_id, kind, user_id) values ($1::uuid, $2::uuid, 'user', $3::uuid) on conflict do nothing", [sql.text(ws.id), sql.text(id), sql.text(uid)]) catch { _ => 0i64 }
+            }
+        }
+    }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_task_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let _ = sql.exec("delete from tasks where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_task_move(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let stage_id: Option<str> = j_str(body, "stageId")
+    if stage_id is .Some(sid) {
+        if !sid.trim().is_empty() {
+            if !is_uuid(sid) { return err_resp(422u16, "invalid", "Invalid stageId") }
+            let ok_stage: bool = db_bool_one(
+                "select exists(
+                    select 1 from project_stages s
+                    join tasks t on t.workspace_id = $1::uuid and t.id = $2::uuid
+                    where s.workspace_id = $1::uuid and s.project_id = t.project_id and s.id = $3::uuid
+                ) as v",
+                [sql.text(ws.id), sql.text(id), sql.text(sid)],
+            ) catch { e => return db_err_resp(e) }
+            if !ok_stage { return err_resp(422u16, "invalid", "Stage does not belong to task project") }
+        }
+    }
+    let _ = sql.exec(
+        "update tasks set
+            stage_id = coalesce($3::uuid, stage_id),
+            status = case when (select counts_as_done from project_stages where workspace_id = $1::uuid and id = $3::uuid) is true then 'done'
+                          when status = 'done' then 'open' else status end,
+            completed_at = case when (select counts_as_done from project_stages where workspace_id = $1::uuid and id = $3::uuid) is true then coalesce(completed_at, now()) else null end,
+            updated_at = now(), version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(stage_id)],
+    ) catch { e => return db_err_resp(e) }
+    handle_task_detail(req, slug, id)
+}
+
+pub fn handle_tasks_bulk(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let ids: Vec<str> = j_str_list(body, "ids")
+    if ids.is_empty() || ids.len() > 200u64 {
+        return err_resp(422u16, "invalid", "ids must contain 1 to 200 task IDs")
+    }
+    let set_obj: std.json.Value = j_get(body, "set") ?? body
+    let has_stage: bool = j_has(set_obj, "stageId")
+    let stage_opt: Option<str> = j_str(set_obj, "stageId")
+    let status_opt: Option<str> = j_str(set_obj, "status")
+    let has_planned: bool = j_has(set_obj, "plannedOn")
+    let planned_opt: Option<str> = j_str(set_obj, "plannedOn")
+    let has_start: bool = j_has(set_obj, "startOn")
+    let start_opt: Option<str> = j_str(set_obj, "startOn")
+    let has_due: bool = j_has(set_obj, "dueOn")
+    let due_opt: Option<str> = j_str(set_obj, "dueOn")
+    let has_role: bool = j_has(set_obj, "roleId")
+    let role_opt: Option<str> = j_str(set_obj, "roleId")
+    let has_urg: bool = j_has(set_obj, "urgency")
+    let urg_opt: Option<i64> = j_int(set_obj, "urgency")
+    let arch_opt: Option<bool> = j_bool(set_obj, "archived")
+
+    let tx_id: u64 = sql.Db.begin(sql.TxMode.Deferred) catch { e => return db_err_resp(e) }
+    let committed: bool = false
+    defer {
+        if !committed { let _ = (try sql.Db.rollback(tx_id)).ok() }
+    }
+    let updated: i64 = 0i64
+    provide { sql.InTx(tx_id) } {
+        for tid in ids {
+            if ensure_task_access(ws, tid) is .Err(r) { return r }
+            if has_stage {
+                if stage_opt is .Some(sid) {
+                    if !sid.trim().is_empty() {
+                        if !is_uuid(sid) { return err_resp(422u16, "invalid", "Invalid stageId") }
+                        let ok_stage: bool = db_bool_one(
+                            "select exists(
+                                select 1 from project_stages s
+                                join tasks t on t.workspace_id = $1::uuid and t.id = $2::uuid
+                                where s.workspace_id = $1::uuid and s.project_id = t.project_id and s.id = $3::uuid
+                            ) as v",
+                            [sql.text(ws.id), sql.text(tid), sql.text(sid)],
+                        ) catch { e => return db_err_resp(e) }
+                        if !ok_stage { return err_resp(422u16, "invalid", "Stage does not belong to task project") }
+                    }
+                }
+            }
+            let n: i64 = sql.exec(
+                "update tasks set
+                    status = coalesce($3, status),
+                    completed_at = case when $3 = 'done' then coalesce(completed_at, now()) when $3 is not null then null else completed_at end,
+                    stage_id = case when $4 then $5::uuid else stage_id end,
+                    planned_on = case when $6 then $7::date else planned_on end,
+                    start_on = case when $8 then $9::date else start_on end,
+                    due_on = case when $10 then $11::date else due_on end,
+                    role_id = case when $12 then $13::uuid else role_id end,
+                    urgency = case when $14 then $15::smallint else urgency end,
+                    archived_at = case when $16 is true then coalesce(archived_at, now()) when $16 is false then null else archived_at end,
+                    updated_at = now(), version = version + 1
+                 where workspace_id = $1::uuid and id = $2::uuid",
+                [
+                    sql.text(ws.id), sql.text(tid),
+                    sql_opt_text(status_opt),
+                    sql.bool(has_stage), sql_opt_text(stage_opt),
+                    sql.bool(has_planned), sql_opt_text(planned_opt),
+                    sql.bool(has_start), sql_opt_text(start_opt),
+                    sql.bool(has_due), sql_opt_text(due_opt),
+                    sql.bool(has_role), sql_opt_text(role_opt),
+                    sql.bool(has_urg), sql_opt_int(urg_opt),
+                    sql_opt_bool(arch_opt),
+                ],
+            ) catch { e => return db_err_resp(e) }
+            updated += n
+        }
+    }
+    sql.Db.commit(tx_id) catch { e => return db_err_resp(e) }
+    committed = true
+    json_resp(200u16, "{\"updated\":${updated}}")
+}
+
+pub fn handle_task_to_day(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let planned_opt: Option<str> = j_str(body, "plannedOn")
+    let eff_date: str = db_str_opt(
+        "update tasks set planned_on = coalesce($3::date, (now() at time zone 'Asia/Seoul')::date), updated_at = now(), version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid returning planned_on::text as v",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(planned_opt)],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    if eff_date.is_empty() { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, "{\"taskId\":${std.json.encode(id)},\"plannedOn\":${std.json.encode(eff_date)}}")
+}
+
+pub fn handle_task_activity(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', ac.id, 'taskId', ac.task_id, 'kind', ac.kind,
+            'actor', jsonb_build_object('kind', case when ac.actor_kind = 'user' then 'user' else 'system' end, 'userId', ac.actor_user_id, 'name', coalesce((select u.display_name from users u where u.id = ac.actor_user_id), '시스템')),
+            'body', ac.body, 'change', ac.change, 'mentions', jsonb_build_object('userIds', to_jsonb(ac.mention_user_ids)),
+            'createdAt', ac.created_at, 'editedAt', ac.edited_at, 'version', ac.version
+         ) order by ac.created_at desc), '[]'::jsonb)::text as j
+         from task_activity ac where ac.workspace_id = $1::uuid and ac.task_id = $2::uuid",
+        [sql.text(ws.id), sql.text(id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_task_comment_create(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if ensure_task_access(ws, id) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let text_body: str = (j_str(body, "body") ?? "").trim().clone()
+    if text_body.is_empty() { return err_resp(422u16, "invalid", "댓글 내용을 써 주세요") }
+    let j: str = db_json_one(
+        "insert into task_activity (workspace_id, task_id, kind, actor_kind, actor_user_id, body)
+         values ($1::uuid, $2::uuid, 'comment', 'user', $3::uuid, $4)
+         returning jsonb_build_object(
+            'id', id, 'taskId', task_id, 'kind', kind,
+            'actor', jsonb_build_object('kind', 'user', 'userId', actor_user_id, 'name', coalesce((select display_name from users where id = actor_user_id), '사용자')),
+            'body', body, 'change', null, 'mentions', jsonb_build_object('userIds', to_jsonb(mention_user_ids)), 'createdAt', created_at, 'editedAt', edited_at, 'version', version
+         )::text as j",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id), sql.text(text_body)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+// ---------- 내 작업 · 라벨 · 알림함 · 배지 ----------
+
+pub fn handle_my_tasks(req: http.Request, query: str) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    let ws_slug: Option<str> = query_param(query, "ws")
+    let inc_done: bool = query_bool(query, "includeDone")
+    let card_sql: str = task_card_json_sql("t")
+    let q: str = "with today_kst as (select (now() at time zone 'Asia/Seoul')::date as d)
+    select jsonb_build_object(
+        'today', (select d from today_kst),
+        'tasks', coalesce((
+            select jsonb_agg(${card_sql} || jsonb_build_object(
+                'bucket', case
+                    when t.status = 'done' then 'done'
+                    when coalesce(t.due_on, t.planned_on) < (select d from today_kst) then 'overdue'
+                    when coalesce(t.due_on, t.planned_on) = (select d from today_kst) then 'today'
+                    when coalesce(t.due_on, t.planned_on) <= (select d from today_kst) + 7 then 'week'
+                    else 'later'
+                end,
+                'workspace', jsonb_build_object('id', w.id, 'slug', w.slug, 'name', w.name),
+                'project', case when p_card.id is not null then jsonb_build_object('id', p_card.id, 'key', p_card.key, 'name', p_card.name, 'roleColor', (select r.color from life_roles r where r.id = project_role(p_card.id))) else null end,
+                'isAssignee', exists(select 1 from task_assignees ta where ta.task_id = t.id and ta.user_id = $1::uuid),
+                'isCreator', t.created_by = $1::uuid,
+                'onDay', case when t.planned_on is not null then jsonb_build_object('taskId', t.id, 'plannedOn', t.planned_on) else null end
+            ) order by coalesce(t.due_on, t.planned_on) nulls last, t.updated_at desc)
+            from tasks t
+            join workspaces w on w.id = t.workspace_id
+            join workspace_members wm on wm.workspace_id = w.id and wm.user_id = $1::uuid
+            left join projects p_card on p_card.id = t.project_id
+            where not w.locked and t.archived_at is null and t.parent_id is null
+              and ($2::text is null or w.slug = $2)
+              and ($4::uuid is null or w.id = $4::uuid)
+              and ($3 or t.status not in ('done','cancelled'))
+              and (t.project_id is null or can_access_project(t.workspace_id, t.project_id, $1::uuid))
+              and (t.created_by = $1::uuid or exists(select 1 from task_assignees ta where ta.task_id = t.id and ta.user_id = $1::uuid))
+        ), '[]'::jsonb),
+        'weekByRole', '[]'::jsonb,
+        'weekEstimateMinutes', 0,
+        'weekFreeMinutes', 2400
+    )::text as j"
+    let j: str = db_json_one(q, [sql.text(user.id), sql_opt_text(ws_slug), sql.bool(inc_done), sql_opt_text(user.scoped_workspace_id)]) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_labels_list(req: http.Request, slug: str, query: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let pid: Option<str> = query_param(query, "projectId")
+    if pid is .Some(p) {
+        if !p.trim().is_empty() {
+            if ensure_project_access(ws, p) is .Err(r) { return r }
+        }
+    }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', l.id, 'projectId', l.project_id, 'name', l.name, 'color', l.color,
+            'position', l.position, 'version', l.version,
+            'taskCount', (select count(*) from task_labels tl where tl.label_id = l.id)
+         ) order by l.position, l.name), '[]'::jsonb)::text as j
+         from labels l where l.workspace_id = $1::uuid
+           and ($2::uuid is null or l.project_id is null or l.project_id = $2::uuid)
+           and (l.project_id is null or can_access_project($1::uuid, l.project_id, $3::uuid))",
+        [sql.text(ws.id), sql_opt_text(pid), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_labels_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    let color: str = j_str(body, "color") ?? "#6b6961"
+    if name.is_empty() { return err_resp(422u16, "invalid", "라벨 이름을 써 주세요") }
+    let pid_opt: Option<str> = j_str(body, "projectId")
+    if pid_opt is .Some(p) {
+        if !p.trim().is_empty() {
+            if ensure_project_access(ws, p) is .Err(r) { return r }
+        }
+    }
+    let j: str = db_json_one(
+        "insert into labels (workspace_id, project_id, name, color, position)
+         values ($1::uuid, $2::uuid, $3, $4, (select coalesce(max(position), -1) + 1 from labels where workspace_id = $1::uuid))
+         returning jsonb_build_object('id', id, 'projectId', project_id, 'name', name, 'color', color, 'position', position, 'version', version, 'taskCount', 0)::text as j",
+        [sql.text(ws.id), sql_opt_text(pid_opt), sql.text(name), sql.text(color)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_labels_patch(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let can_acc: bool = db_bool_one(
+        "select exists(
+            select 1 from labels l
+            where l.workspace_id = $1::uuid and l.id = $2::uuid
+              and (l.project_id is null or can_access_project($1::uuid, l.project_id, $3::uuid))
+        ) as v",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    if !can_acc { return err_resp(404u16, "not_found", "not found") }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let j_opt: Option<str> = db_json_opt(
+        "update labels set
+            name = coalesce(nullif(trim($3), ''), name),
+            color = coalesce(nullif(trim($4), ''), color),
+            version = version + 1
+         where workspace_id = $1::uuid and id = $2::uuid
+         returning jsonb_build_object(
+            'id', id, 'projectId', project_id, 'name', name, 'color', color,
+            'position', position, 'version', version,
+            'taskCount', (select count(*) from task_labels tl where tl.label_id = labels.id)
+         )::text as j",
+        [sql.text(ws.id), sql.text(id), sql_opt_text(j_str(body, "name")), sql_opt_text(j_str(body, "color"))],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(404u16, "not_found", "not found") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_labels_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_write_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let can_acc: bool = db_bool_one(
+        "select exists(
+            select 1 from labels l
+            where l.workspace_id = $1::uuid and l.id = $2::uuid
+              and (l.project_id is null or can_access_project($1::uuid, l.project_id, $3::uuid))
+        ) as v",
+        [sql.text(ws.id), sql.text(id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    if !can_acc { return err_resp(404u16, "not_found", "not found") }
+    let _ = sql.exec("delete from labels where workspace_id = $1::uuid and id = $2::uuid", [sql.text(ws.id), sql.text(id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_notifications_list(req: http.Request, query: str) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let ws_slug: Option<str> = query_param(query, "ws")
+    let kind_q: Option<str> = query_param(query, "kind")
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'counts', jsonb_build_object(
+                'unread', (select count(*) from notifications n where n.user_id = $1::uuid and n.read_at is null and n.hidden_at is null),
+                'all', (select count(*) from notifications n where n.user_id = $1::uuid and n.hidden_at is null)
+            ),
+            'items', coalesce((
+                select jsonb_agg(jsonb_build_object(
+                    'id', n.id,
+                    'workspace', jsonb_build_object('id', w.id, 'slug', w.slug, 'name', w.name),
+                    'kind', n.kind,
+                    'actor', jsonb_build_object('kind', case when n.actor_user_id is not null then 'user' else 'system' end, 'userId', n.actor_user_id, 'name', coalesce((select u.display_name from users u where u.id = n.actor_user_id), '시스템')),
+                    'task', case when t.id is not null and (t.project_id is null or can_access_project(n.workspace_id, t.project_id, $1::uuid)) then jsonb_build_object('id', t.id, 'key', null, 'title', t.title, 'status', t.status, 'projectId', t.project_id, 'projectName', (select p.name from projects p where p.id = t.project_id)) else null end,
+                    'activityId', n.activity_id, 'title', n.title, 'excerpt', n.excerpt,
+                    'createdAt', n.created_at, 'readAt', n.read_at, 'snoozedUntil', n.snoozed_until
+                ) order by n.created_at desc)
+                from notifications n
+                join workspaces w on w.id = n.workspace_id
+                left join tasks t on t.id = n.task_id
+                where n.user_id = $1::uuid and n.hidden_at is null
+                  and ($2::text is null or w.slug = $2)
+                  and ($3::text is null or $3 = 'all' or ($3 = 'unread' and n.read_at is null) or n.kind = $3)
+                limit 50
+            ), '[]'::jsonb)
+         )::text as j",
+        [sql.text(user.id), sql_opt_text(ws_slug), sql_opt_text(kind_q)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_notifications_read_all(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let n: i64 = sql.exec("update notifications set read_at = now() where user_id = $1::uuid and read_at is null", [sql.text(user.id)]) catch { e => return db_err_resp(e) }
+    json_resp(200u16, "{\"updated\":${n}}")
+}
+
+pub fn handle_notifications_patch(req: http.Request, id: str) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let _ = sql.exec(
+        "update notifications set
+            read_at = case when $3 is true then coalesce(read_at, now()) when $3 is false then null else read_at end,
+            hidden_at = case when $4 is true then coalesce(hidden_at, now()) when $4 is false then null else hidden_at end
+         where id = $1::uuid and user_id = $2::uuid",
+        [sql.text(id), sql.text(user.id), sql_opt_bool(j_bool(body, "read")), sql_opt_bool(j_bool(body, "hidden"))],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, "{\"id\":${std.json.encode(id)}}")
+}
+
+pub fn handle_badges(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let n: i64 = db_i64_one("select count(*) as v from notifications where user_id = $1::uuid and workspace_id = $2::uuid and read_at is null and hidden_at is null", [sql.text(ws.user_id), sql.text(ws.id)]) catch { _ => 0i64 }
+    json_resp(200u16, "{\"notifications\":${n}}")
+}

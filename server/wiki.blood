@@ -1,0 +1,147 @@
+namespace accord_blood
+
+pub struct ParsedMarkdown {
+    pub title: str,
+    pub para_level: str,
+    pub tags: Vec<str>,
+    pub links: Vec<str>,
+}
+
+pub fn normalize_note_path(raw: str) -> Option<str> {
+    for i in 0u64..raw.len() {
+        let b: u8 = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == ':' {
+            return .None
+        }
+    }
+    let trimmed: str = raw.trim().replace("\\", "/")
+    let stripped: str = if trimmed.starts_with("/") {
+        trimmed[1u64..trimmed.len()].clone()
+    } else {
+        trimmed
+    }
+    if stripped.is_empty() || stripped.len() > 280u64 || stripped.contains("..") {
+        return .None
+    }
+    let segs: Vec<str> = stripped.split("/")
+    for seg in segs {
+        if seg.is_empty() || seg.starts_with(".") {
+            return .None
+        }
+    }
+    if stripped.ends_with(".markdown") {
+        let base: str = stripped[0u64..(stripped.len() - 9u64)].clone()
+        return .Some("${base}.md")
+    }
+    if stripped.ends_with(".md") {
+        return .Some(stripped)
+    }
+    .Some("${stripped}.md")
+}
+
+pub fn infer_para_from_path(path: str) -> str {
+    let low: str = std.text.ascii_lower_str(path)
+    if low.starts_with("10-project") || low.starts_with("10. project") || low.starts_with("project") {
+        return "project"
+    }
+    if low.starts_with("20-area") || low.starts_with("20. area") || low.starts_with("area") {
+        return "area"
+    }
+    if low.starts_with("30-resource") || low.starts_with("30. resource") || low.starts_with("resource") {
+        return "resource"
+    }
+    if low.starts_with("40-archive") || low.starts_with("40. archive") || low.starts_with("archive") {
+        return "archive"
+    }
+    "inbox"
+}
+
+pub fn parse_markdown_meta(path: str, raw: str) -> ParsedMarkdown {
+    let lines: Vec<str> = raw.replace("\r\n", "\n").lines()
+    let para: str = infer_para_from_path(path)
+    let title: str = ""
+    let tags: Vec<str> = []
+    let links: Vec<str> = []
+    let in_fm: bool = lines.len() > 0u64 && lines[0u64].trim() == "---"
+    let in_code: bool = false
+    let start_idx: u64 = if in_fm { 1u64 } else { 0u64 }
+
+    for i in start_idx..lines.len() {
+        let line: str = lines[i].clone()
+        let trimmed: str = line.trim()
+        if in_fm {
+            if trimmed == "---" {
+                in_fm = false
+                continue
+            }
+            if trimmed.starts_with("para:") {
+                let v: str = std.text.ascii_lower_str(trimmed[5u64..trimmed.len()].trim())
+                if v == "project" || v == "area" || v == "resource" || v == "archive" || v == "inbox" {
+                    para = v
+                }
+            }
+            if trimmed.starts_with("tags:") {
+                let v: str = trimmed[5u64..trimmed.len()].trim().replace("[", "").replace("]", "")
+                for part in v.split(",") {
+                    let t: str = part.trim()
+                    if !t.is_empty() && !tags.contains(t) {
+                        tags.push(t.clone())
+                    }
+                }
+            }
+            continue
+        }
+        if trimmed.starts_with("```") {
+            in_code = !in_code
+            continue
+        }
+        if in_code {
+            continue
+        }
+        if title.is_empty() && trimmed.starts_with("# ") {
+            title = trimmed[2u64..trimmed.len()].trim().clone()
+        }
+        extract_wikilinks_from_line(line, mut links)
+        extract_tags_from_line(line, mut tags)
+    }
+
+    if title.is_empty() {
+        let parts: Vec<str> = path.split("/")
+        let leaf: str = if parts.len() > 0u64 { parts[parts.len() - 1u64].clone() } else { "Untitled.md" }
+        title = leaf.replace(".md", "").replace("-", " ")
+    }
+
+    ParsedMarkdown { title: title, para_level: para, tags: tags, links: links }
+}
+
+priv fn extract_wikilinks_from_line(line: str, mut out: Vec<str>) {
+    let pos: u64 = 0u64
+    loop (i: u64 = pos) {
+        let start_opt: Option<u64> = try line.find_from("[[", i)
+        let .Some(s) = start_opt else { return }
+        let after: u64 = s + 2u64
+        let end_opt: Option<u64> = try line.find_from("]]", after)
+        let .Some(e) = end_opt else { return }
+        let inner: str = line[after..e].clone()
+        let pipe_parts: Vec<str> = inner.split("|")
+        let first_pipe: str = if pipe_parts.len() > 0u64 { pipe_parts[0u64].clone() } else { "" }
+        let hash_parts: Vec<str> = first_pipe.split("#")
+        let target: str = if hash_parts.len() > 0u64 { hash_parts[0u64].trim().clone() } else { "" }
+        if !target.is_empty() && !out.contains(target) {
+            out.push(target.clone())
+        }
+        continue(e + 2u64)
+    }
+}
+
+priv fn extract_tags_from_line(line: str, mut out: Vec<str>) {
+    for tok in line.split(" ") {
+        let t: str = tok.trim()
+        if t.len() >= 2u64 && t.starts_with("#") && !t.starts_with("##") {
+            let clean: str = t[1u64..t.len()].clone().replace(",", "").replace(".", "").replace(")", "")
+            if !clean.is_empty() && !out.contains(clean) {
+                out.push(clean.clone())
+            }
+        }
+    }
+}

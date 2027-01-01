@@ -1,0 +1,384 @@
+namespace accord_blood
+
+// Accord Blood v0.0.30 Server
+// PostgreSQL (sql.pg) + Argon2id (crypto.awslc) + Accord React SPA + Team LLM Wiki + MCP
+
+priv fn web_root_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("ACCORD_WEB_DIR") ?? "../web/dist"
+}
+
+priv fn static_security_headers(cache: str) -> str {
+    "Cache-Control: ${cache}\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\nContent-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'\r\n"
+}
+
+priv fn mime_for_path(p: str) -> str {
+    if p.ends_with(".html") { return "text/html; charset=utf-8" }
+    if p.ends_with(".js") || p.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if p.ends_with(".css") { return "text/css; charset=utf-8" }
+    if p.ends_with(".svg") { return "image/svg+xml" }
+    if p.ends_with(".png") { return "image/png" }
+    if p.ends_with(".jpg") || p.ends_with(".jpeg") { return "image/jpeg" }
+    if p.ends_with(".ico") { return "image/x-icon" }
+    if p.ends_with(".json") || p.ends_with(".webmanifest") { return "application/json; charset=utf-8" }
+    if p.ends_with(".woff2") { return "font/woff2" }
+    "application/octet-stream"
+}
+
+priv fn serve_static(path: str) -> http.Response needs { std.sys.Env, std.sys.Fs } {
+    let root: str = web_root_dir()
+    let rel: str = path.clone()
+    while rel.starts_with("/") {
+        rel = rel[1u64..rel.len()].clone()
+    }
+    if rel.is_empty() {
+        rel = "index.html"
+    }
+    if rel.contains("..") || rel.contains("\\") || rel.starts_with("/") || rel.contains("\0") {
+        return err_resp(400u16, "bad_path", "Bad path")
+    }
+    let candidate: str = std.path.join(root, rel)
+    let is_asset: bool = rel.starts_with("assets/")
+    let exists: bool = std.sys.Fs.exists(candidate) catch { _ => false }
+    if exists {
+        let data_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(candidate)
+        if data_res is .Ok(bytes) {
+            let cache: str = if is_asset { "public, max-age=31536000, immutable" } else { "no-cache" }
+            return http.Response {
+                status: 200u16,
+                content_type: mime_for_path(candidate),
+                headers: static_security_headers(cache),
+                body: .Bytes(bytes),
+            }
+        }
+    }
+    if is_asset {
+        return http.Response {
+            status: 404u16,
+            content_type: "text/plain; charset=utf-8",
+            headers: static_security_headers("no-store"),
+            body: .Text("Asset not found"),
+        }
+    }
+    let index_path: str = std.path.join(root, "index.html")
+    let idx_bytes: Vec<u8> = std.sys.Fs.read(index_path) catch { _ => [] }
+    if idx_bytes.is_empty() {
+        return err_resp(503u16, "no_web", "Accord frontend dist not found")
+    }
+    http.Response {
+        status: 200u16,
+        content_type: "text/html; charset=utf-8",
+        headers: static_security_headers("no-cache"),
+        body: .Bytes(idx_bytes),
+    }
+}
+
+priv fn dispatch_api(req: http.Request, path: str, query: str) -> http.Response
+    needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, crypto.Crypto }
+{
+    let m: http.Method = req.method()
+    // Strip leading "/api"
+    let sub: str = if path.starts_with("/api/") {
+        path[4u64..path.len()].clone()
+    } else if path == "/api" {
+        "/"
+    } else {
+        path.clone()
+    }
+    let segs: Vec<str> = path_segments(sub)
+    let n: u64 = segs.len()
+
+    // ----- 전역 경로 (/api/...) -----
+    if n == 1u64 {
+        let s0: str = segs[0u64].clone()
+        if s0 == "health" && m == .Get { return handle_health() }
+        if s0 == "features" && m == .Get { return handle_features() }
+        if s0 == "mcp" && m == .Post { return handle_mcp(req) }
+        if s0 == "mcp" && (m == .Get || m == .Delete) {
+            return json_resp_headers(405u16, "{\"error\":{\"code\":\"method_not_allowed\",\"message\":\"Use POST for MCP JSON-RPC\"}}", "Allow: POST\r\n")
+        }
+        if s0 == "me" && m == .Get { return handle_me_get(req) }
+        if s0 == "me" && m == .Patch { return handle_me_patch(req) }
+        if s0 == "workspaces" && m == .Get { return handle_workspaces_list(req) }
+        if s0 == "workspaces" && m == .Post { return handle_workspaces_create(req) }
+        if s0 == "project-tree" && m == .Get { return handle_project_tree(req) }
+        if s0 == "my-tasks" && m == .Get { return handle_my_tasks(req, query) }
+        if s0 == "notifications" && m == .Get { return handle_notifications_list(req, query) }
+    }
+
+    if n == 2u64 {
+        let s0: str = segs[0u64].clone()
+        let s1: str = segs[1u64].clone()
+        if s0 == "auth" && s1 == "options" && m == .Get { return handle_auth_options() }
+        if s0 == "auth" && s1 == "register" && m == .Post { return handle_register(req) }
+        if s0 == "auth" && s1 == "login" && m == .Post { return handle_login(req) }
+        if s0 == "auth" && s1 == "dev-login" && m == .Post { return handle_dev_login(req) }
+        if s0 == "auth" && s1 == "logout" && m == .Post { return handle_logout(req) }
+        if s0 == "auth" && s1 == "password" && m == .Post { return handle_change_password(req) }
+        if s0 == "me" && s1 == "settings" && m == .Get { return handle_settings_get(req) }
+        if s0 == "me" && s1 == "settings" && m == .Put { return handle_settings_put(req) }
+        if s0 == "notifications" && s1 == "read-all" && m == .Post { return handle_notifications_read_all(req) }
+        if s0 == "notifications" && m == .Patch { return handle_notifications_patch(req, s1) }
+        if s0 == "w" && m == .Patch { return handle_workspace_patch(req, s1) }
+    }
+
+    if n == 3u64 && segs[0u64] == "project-tree" && segs[1u64] == "roles" && segs[2u64] == "reorder" && m == .Post {
+        return handle_project_tree_reorder_roles(req)
+    }
+
+    // ----- 워크스페이스 경로 (/api/w/{ws}/...) -----
+    if n >= 3u64 && segs[0u64] == "w" {
+        let slug: str = segs[1u64].clone()
+        let r0: str = segs[2u64].clone()
+
+        if n == 3u64 {
+            if r0 == "members" && m == .Get { return handle_members_list(req, slug) }
+            if r0 == "invites" && m == .Get { return handle_invites_list(req, slug) }
+            if r0 == "invites" && m == .Post { return handle_invites_create(req, slug) }
+            if r0 == "export" && m == .Get { return handle_export(req, slug) }
+            if r0 == "badges" && m == .Get { return handle_badges(req, slug) }
+            if r0 == "search" && m == .Get { return handle_search(req, slug, query) }
+            if r0 == "sync-tokens" && m == .Get { return handle_sync_tokens_list(req, slug) }
+            if r0 == "sync-tokens" && m == .Post { return handle_sync_tokens_create(req, slug) }
+            if r0 == "roles" && m == .Get { return handle_roles_list(req, slug, query) }
+            if r0 == "roles" && m == .Post { return handle_roles_create(req, slug) }
+            if r0 == "values" && m == .Get { return handle_values_list(req, slug) }
+            if r0 == "values" && m == .Post { return handle_values_create(req, slug) }
+            if r0 == "missions" && m == .Get { return handle_missions_list(req, slug, query) }
+            if r0 == "missions" && m == .Post { return handle_missions_create(req, slug) }
+            if r0 == "direction-notes" && m == .Get { return handle_direction_notes_list(req, slug) }
+            if r0 == "direction-notes" && m == .Post { return handle_direction_notes_create(req, slug) }
+            if r0 == "goals" && m == .Get { return handle_goals_list(req, slug, query) }
+            if r0 == "goals" && m == .Post { return handle_goals_create(req, slug) }
+            if r0 == "events" && m == .Get { return handle_events_list(req, slug, query) }
+            if r0 == "events" && m == .Post { return handle_events_create(req, slug) }
+            if r0 == "records" && m == .Get { return handle_records_list(req, slug, query) }
+            if r0 == "records" && m == .Post { return handle_records_create(req, slug) }
+            if r0 == "record-groups" && m == .Get { return handle_record_groups_list(req, slug) }
+            if r0 == "record-groups" && m == .Post { return handle_record_groups_create(req, slug) }
+            if r0 == "inbox" && m == .Get { return handle_inbox_list(req, slug, query) }
+            if r0 == "inbox" && m == .Post { return handle_inbox_create(req, slug) }
+            if r0 == "activity" && m == .Get { return handle_activity_list(req, slug, query) }
+            if r0 == "activity" && m == .Post { return handle_activity_create(req, slug) }
+            if r0 == "projects" && m == .Get { return handle_projects_list(req, slug, query) }
+            if r0 == "projects" && m == .Post { return handle_projects_create(req, slug) }
+            if r0 == "tasks" && m == .Get { return handle_tasks_list(req, slug, query) }
+            if r0 == "tasks" && m == .Post { return handle_tasks_create(req, slug) }
+            if r0 == "labels" && m == .Get { return handle_labels_list(req, slug, query) }
+            if r0 == "labels" && m == .Post { return handle_labels_create(req, slug) }
+            if r0 == "cli-activity" && m == .Get { return handle_cli_activity_list(req, slug, query) }
+            if r0 == "cli-activity" && m == .Post { return handle_cli_activity_create(req, slug) }
+            if r0 == "briefing" && m == .Get { return handle_briefing_get(req, slug) }
+            if r0 == "episodes" && m == .Get { return handle_episodes_list(req, slug, query) }
+            if r0 == "episodes" && m == .Post { return handle_episodes_create(req, slug) }
+            if r0 == "dream-proposals" && m == .Get { return handle_dream_proposals_list(req, slug) }
+            if r0 == "dream-proposals" && m == .Post { return handle_dream_proposals_create(req, slug) }
+        }
+
+        if n == 4u64 {
+            let r1: str = segs[3u64].clone()
+            if r0 == "invites" && m == .Delete { return handle_invites_delete(req, slug, r1) }
+            if r0 == "members" && m == .Patch { return handle_member_patch(req, slug, r1) }
+            if r0 == "members" && m == .Delete { return handle_member_delete(req, slug, r1) }
+            if r0 == "sync-tokens" && m == .Delete { return handle_sync_tokens_delete(req, slug, r1) }
+            if r0 == "roles" && m == .Patch { return handle_roles_patch(req, slug, r1) }
+            if r0 == "values" && m == .Patch { return handle_values_patch(req, slug, r1) }
+            if r0 == "values" && m == .Delete { return handle_values_delete(req, slug, r1) }
+            if r0 == "direction-notes" && m == .Patch { return handle_direction_notes_patch(req, slug, r1) }
+            if r0 == "direction-notes" && m == .Delete { return handle_direction_notes_delete(req, slug, r1) }
+            if r0 == "goals" && m == .Patch { return handle_goals_patch(req, slug, r1) }
+            if r0 == "goals" && m == .Delete { return handle_goals_delete(req, slug, r1) }
+            if r0 == "goal-steps" && m == .Patch { return handle_goal_step_patch(req, slug, r1) }
+            if r0 == "goal-steps" && m == .Delete { return handle_goal_step_delete(req, slug, r1) }
+            if r0 == "compass" && m == .Get { return handle_compass_get(req, slug, r1) }
+            if r0 == "compass" && m == .Put { return handle_compass_put(req, slug, r1) }
+            if r0 == "compass-goals" && m == .Patch { return handle_compass_goal_patch(req, slug, r1) }
+            if r0 == "compass-goals" && m == .Delete { return handle_compass_goal_delete(req, slug, r1) }
+            if r0 == "events" && m == .Patch { return handle_events_patch(req, slug, r1) }
+            if r0 == "events" && m == .Delete { return handle_events_delete(req, slug, r1) }
+            if r0 == "records" && r1 == "summary" && m == .Get { return handle_records_summary(req, slug) }
+            if r0 == "records" && m == .Patch { return handle_records_patch(req, slug, r1) }
+            if r0 == "records" && m == .Delete { return handle_records_delete(req, slug, r1) }
+            if r0 == "record-groups" && m == .Patch { return handle_record_groups_patch(req, slug, r1) }
+            if r0 == "record-groups" && m == .Delete { return handle_record_groups_delete(req, slug, r1) }
+            if r0 == "inbox" && m == .Patch { return handle_inbox_patch(req, slug, r1) }
+            if r0 == "activity" && r1 == "cards" && m == .Get { return handle_activity_cards(req, slug) }
+            if r0 == "activity" && r1 == "rules" && m == .Get { return handle_activity_rules_list(req, slug) }
+            if r0 == "activity" && m == .Patch { return handle_activity_patch(req, slug, r1) }
+            if r0 == "activity" && m == .Delete { return handle_activity_delete(req, slug, r1) }
+            if r0 == "time" && r1 == "summary" && m == .Get { return handle_time_summary(req, slug, query) }
+            if r0 == "projects" && r1 == "reorder" && m == .Post { return handle_projects_reorder(req, slug) }
+            if r0 == "projects" && m == .Get { return handle_project_show(req, slug, r1) }
+            if r0 == "projects" && m == .Patch { return handle_project_patch(req, slug, r1) }
+            if r0 == "projects" && m == .Delete { return handle_project_delete(req, slug, r1) }
+            if r0 == "stages" && m == .Patch { return handle_stage_patch(req, slug, r1) }
+            if r0 == "stages" && m == .Delete { return handle_stage_delete(req, slug, r1, query) }
+            if r0 == "tasks" && r1 == "bulk" && m == .Post { return handle_tasks_bulk(req, slug) }
+            if r0 == "tasks" && m == .Get { return handle_task_detail(req, slug, r1) }
+            if r0 == "tasks" && m == .Patch { return handle_task_patch(req, slug, r1) }
+            if r0 == "tasks" && m == .Delete { return handle_task_delete(req, slug, r1) }
+            if r0 == "labels" && m == .Patch { return handle_labels_patch(req, slug, r1) }
+            if r0 == "labels" && m == .Delete { return handle_labels_delete(req, slug, r1) }
+            if r0 == "wiki" && r1 == "notes" && m == .Get { return handle_wiki_notes_list(req, slug, query) }
+            if r0 == "wiki" && r1 == "notes" && m == .Post { return handle_wiki_note_create(req, slug) }
+            if r0 == "wiki" && r1 == "graph" && m == .Get { return handle_wiki_graph(req, slug) }
+            if r0 == "wiki" && r1 == "import" && m == .Post { return handle_wiki_import(req, slug) }
+            if r0 == "wiki" && r1 == "export.zip" && m == .Get { return handle_wiki_export_zip(req, slug) }
+            if r0 == "wiki" && r1 == "sync" && m == .Post { return handle_wiki_sync(req, slug) }
+            if r0 == "bootstrap" && r1 == "parse" && m == .Post { return handle_bootstrap_parse(req, slug) }
+        }
+
+        if n == 5u64 {
+            let r1: str = segs[3u64].clone()
+            let r2: str = segs[4u64].clone()
+            if r0 == "goals" && r2 == "steps" && m == .Post { return handle_goal_step_create(req, slug, r1) }
+            if r0 == "goal-steps" && r2 == "reflect" && m == .Post { return handle_goal_step_reflect(req, slug, r1) }
+            if r0 == "compass" && r2 == "goals" && m == .Post { return handle_compass_goal_create(req, slug, r1) }
+            if r0 == "compass" && r2 == "copy-last" && m == .Post { return handle_compass_copy_last(req, slug, r1) }
+            if r0 == "compass" && r2 == "carry" && m == .Post { return handle_compass_carry(req, slug, r1) }
+            if r0 == "compass" && r2 == "review" && m == .Get { return handle_compass_review(req, slug, r1) }
+            if r0 == "inbox" && r2 == "convert" && m == .Post { return handle_inbox_convert(req, slug, r1) }
+            if r0 == "projects" && r2 == "sharing" && m == .Get { return handle_project_sharing_get(req, slug, r1) }
+            if r0 == "projects" && r2 == "sharing" && m == .Put { return handle_project_sharing_put(req, slug, r1) }
+            if r0 == "projects" && r2 == "overview" && m == .Get { return handle_project_overview(req, slug, r1) }
+            if r0 == "projects" && r2 == "stages" && m == .Get { return handle_project_stages_list(req, slug, r1) }
+            if r0 == "projects" && r2 == "stages" && m == .Post { return handle_project_stages_create(req, slug, r1) }
+            if r0 == "projects" && r2 == "board" && m == .Get { return handle_project_board(req, slug, r1, query) }
+            if r0 == "projects" && r2 == "backlog" && m == .Get { return handle_project_backlog(req, slug, r1, query) }
+            if r0 == "projects" && r2 == "calendar" && m == .Get { return handle_project_calendar(req, slug, r1, query) }
+            if r0 == "projects" && r2 == "gantt" && m == .Get { return handle_project_gantt(req, slug, r1) }
+            if r0 == "tasks" && r2 == "move" && m == .Post { return handle_task_move(req, slug, r1) }
+            if r0 == "tasks" && (r2 == "to-day" || r2 == "send-to-day") && m == .Post { return handle_task_to_day(req, slug, r1) }
+            if r0 == "tasks" && r2 == "activity" && m == .Get { return handle_task_activity(req, slug, r1) }
+            if r0 == "tasks" && r2 == "comments" && m == .Post { return handle_task_comment_create(req, slug, r1) }
+            if r0 == "wiki" && r1 == "notes" && m == .Get { return handle_wiki_note_show(req, slug, r2) }
+            if r0 == "wiki" && r1 == "notes" && m == .Patch { return handle_wiki_note_patch(req, slug, r2) }
+            if r0 == "wiki" && r1 == "notes" && m == .Delete { return handle_wiki_note_delete(req, slug, r2) }
+            if r0 == "dream-proposals" && r2 == "apply" && m == .Post { return handle_dream_proposal_apply(req, slug, r1) }
+            if r0 == "dream-proposals" && r2 == "revert" && m == .Post { return handle_dream_proposal_revert(req, slug, r1) }
+            if r0 == "dream-proposals" && r2 == "reject" && m == .Post { return handle_dream_proposal_reject(req, slug, r1) }
+        }
+
+        if n == 6u64 && r0 == "projects" && segs[4u64] == "stages" && segs[5u64] == "reorder" && m == .Post {
+            return handle_project_stages_reorder(req, slug, segs[3u64].clone())
+        }
+        if n == 8u64 && r0 == "wiki" && segs[3u64] == "notes" && segs[5u64] == "revisions" && segs[7u64] == "restore" && m == .Post {
+            return handle_wiki_revision_restore(req, slug, segs[4u64].clone(), segs[6u64].clone())
+        }
+    }
+
+    err_resp(404u16, "not_found", "not found")
+}
+
+pub layer AccordPureBloodApp: http.App needs { sql.Db, std.sys.Env, std.sys.Fs, std.sys.Random, crypto.Crypto } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/api/health", 1u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path: str = std.text.from_utf8_slice(req.path()) catch { _ => "/" }
+        let query: str = std.text.from_utf8_slice(req.query()) catch { _ => "" }
+        if path.starts_with("/api/") || path == "/api" {
+            return dispatch_api(req, path, query)
+        }
+        serve_static(path)
+    }
+}
+
+priv fn open_db_pool_with_retry(db_url: str) -> sql.pg.Pool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, crypto.Crypto, tls.Tls } fails { sql.Error } {
+    for attempt in 1u64..11u64 {
+        let res: Result<sql.pg.Pool, sql.Error> = try sql.pg.Pool.open_url(db_url)
+        match res {
+            .Ok(pool) => return pool,
+            .Err(e) => {
+                if attempt >= 10u64 {
+                    fail e
+                }
+                std.sys.Stdio.eprintln("PostgreSQL connect attempt ${attempt}/10 failed, retrying in 1s...")
+                std.sys.Clock.sleep(std.time.nanos(1_000_000_000u64))
+            }
+        }
+    }
+    sql.pg.Pool.open_url(db_url)?
+}
+
+pub fn main() fails { std.sys.IoError, http.RouteConflict, sql.Error } {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live, tls.Disabled } {
+        let db_url: str = std.sys.Env.var("DATABASE_URL") ?? "postgres://postgres:accord@127.0.0.1:5432/accord"
+        let port_str: str = std.sys.Env.var("ACCORD_PORT") ?? "8787"
+        let port_u64: u64 = std.num.parse_u64(port_str) ?? 8787u64
+        let port: u16 = if port_u64 > 0u64 && port_u64 <= 65535u64 { port_u64.to_u16() } else { 8787u16 }
+        let bind_any: bool = (std.sys.Env.var("ACCORD_BIND_ANY") ?? "0") == "1"
+
+        let pool: sql.pg.Pool = open_db_pool_with_retry(db_url)?
+        defer { sql.pg.Pool.close(move pool) }
+        provide { sql.pg.Pooled(pool) } {
+            provide { AccordPureBloodApp } {
+                let listener: std.os.Fd = if bind_any {
+                    http.listen_on(http.ANY_ADDR, port)?
+                } else {
+                    http.listen(port)?
+                }
+                defer { std.sys.Net.close(move listener) ?? () }
+                let host_label: str = if bind_any { "0.0.0.0" } else { "127.0.0.1" }
+                std.sys.Stdio.eprintln("Accord Blood server (v0.0.30 + PostgreSQL) listening at http://${host_label}:${port}")
+                let signals: std.sys.SignalWatcher = std.sys.Signals.open([.Int, .Term])?
+                defer { signals.close() ?? () }
+                http.serve_on_signals(listener, signals, http.ServeOptions {}, { _ => .Continue })?
+            }
+        }
+    }
+}
+
+test "wiki markdown parser extracts para, title, tags, and wikilinks" {
+    let md: str = """
+---
+para: project
+tags: [blood, accord]
+---
+
+# Accord Wiki
+
+See [[Architecture]] and [[MCP Guide|MCP]] #team
+```
+[[Ignored]] #ignored
+```
+"""
+    let meta: ParsedMarkdown = parse_markdown_meta("10-Projects/Accord/Overview.md", md)
+    assert meta.title == "Accord Wiki"
+    assert meta.para_level == "project"
+    assert meta.links.contains("Architecture")
+    assert meta.links.contains("MCP Guide")
+    assert !meta.links.contains("Ignored")
+    assert meta.tags.contains("blood")
+    assert meta.tags.contains("team")
+    assert !meta.tags.contains("ignored")
+}
+
+test "note path sanitizer rejects traversal, dotfiles, colons, and control chars" {
+    assert normalize_note_path("../etc/passwd").is_none()
+    assert normalize_note_path(".env").is_none()
+    assert normalize_note_path("C:/Windows/note.md").is_none()
+    assert normalize_note_path("foo\rbar.md").is_none()
+    assert normalize_note_path("foo\nbar.md").is_none()
+    assert normalize_note_path("foo\0bar.md").is_none()
+    assert normalize_note_path("10-Projects/Accord/Note") == .Some("10-Projects/Accord/Note.md")
+}
+
+test "helpers validate hex uuid, escape ilike, and truncate utf8" {
+    assert is_uuid("550e8400-e29b-41d4-a716-446655440000")
+    assert !is_uuid("550e8400-e29b-41d4-a716-44665544000z")
+    assert escape_ilike("100%_test\\x") == "100\\%\\_test\\\\x"
+    assert truncate_utf8("abcdef", 4u64) == "abcd"
+    assert truncate_utf8("한글테스트", 7u64) == "한글"
+}
+
+test "argon2id hash and verify roundtrip and bounds checks" {
+    provide { std.sys.Host, crypto.awslc.Sys, crypto.awslc.Live } {
+        let h: str = hash_password_argon2("demo1234")?
+        assert h.starts_with("$$argon2id$$v=19$$")
+        assert verify_password_argon2("demo1234", h)
+        assert !verify_password_argon2("wrongpass", h)
+        assert !verify_password_argon2("demo1234", "$$argon2id$$v=19$$m=19456,t=2,p=99$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+        assert !verify_password_argon2("demo1234", "prefix$$argon2id$$v=19$$m=19456,t=2,p=1$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+    }
+}

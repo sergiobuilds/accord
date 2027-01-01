@@ -1,0 +1,186 @@
+direction: right
+
+title: Accord — Shared Ledger & Wiki ERD {
+  near: top-center
+  shape: text
+  style.font-size: 22
+  style.bold: true
+}
+
+users: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  email: text
+  display_name: text
+  created_at: timestamptz
+}
+
+sessions: {
+  shape: sql-table
+  token_hash: bytea {constraint: primary-key}
+  user_id: uuid {constraint: foreign-key}
+  created_at: timestamptz
+  expires_at: timestamptz
+}
+
+workspaces: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  slug: text
+  name: text
+  kind: text
+}
+
+workspace_members: {
+  shape: sql-table
+  workspace_id: uuid {constraint: foreign-key}
+  user_id: uuid {constraint: foreign-key}
+  role: text
+}
+
+sync_tokens: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  user_id: uuid {constraint: foreign-key}
+  label: text
+  scope: text
+  token_hash: bytea
+  expires_at: timestamptz
+  revoked_at: timestamptz
+}
+
+core_values: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  name: text
+  description: text
+  position: int
+}
+
+mission_versions: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  kind: text
+  body: text
+  created_at: timestamptz
+}
+
+life_roles: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  name: text
+  statement: text
+  color: text
+}
+
+goals: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  title: text
+  status: text
+  due_on: date
+}
+
+goal_roles: {
+  shape: sql-table
+  goal_id: uuid {constraint: foreign-key}
+  role_id: uuid {constraint: foreign-key}
+}
+
+projects: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  parent_id: uuid {constraint: foreign-key}
+  tree_level: text
+  name: text
+  status: text
+  visibility: text
+  repos: "text[]"
+}
+
+tasks: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  project_id: uuid {constraint: foreign-key}
+  title: text
+  status: text
+  due_on: date
+}
+
+wiki_notes: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  project_id: uuid {constraint: foreign-key}
+  path: text
+  layer: text
+  entity_kind: text
+  immutable: boolean
+  content: text
+  links: "text[]"
+}
+
+wiki_revisions: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  note_id: uuid {constraint: foreign-key}
+  content: text
+  edited_by_kind: text
+  created_at: timestamptz
+}
+
+dream_proposals: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  source_note_id: uuid {constraint: foreign-key}
+  source_kind: text
+  title: text
+  status: text
+  ops_json: jsonb
+  snapshot_json: jsonb
+  applied_at: timestamptz
+  reverted_at: timestamptz
+}
+
+agent_sessions: {
+  shape: sql-table
+  id: uuid {constraint: primary-key}
+  workspace_id: uuid {constraint: foreign-key}
+  project_id: uuid {constraint: foreign-key}
+  provider: text
+  session_key: text
+  outcome: text
+  prompts: jsonb
+  started_at: timestamptz
+}
+
+sessions.user_id -> users.id
+workspace_members.workspace_id -> workspaces.id
+workspace_members.user_id -> users.id
+sync_tokens.workspace_id -> workspaces.id
+sync_tokens.user_id -> users.id
+core_values.workspace_id -> workspaces.id
+mission_versions.workspace_id -> workspaces.id
+life_roles.workspace_id -> workspaces.id
+goals.workspace_id -> workspaces.id
+goal_roles.goal_id -> goals.id
+goal_roles.role_id -> life_roles.id
+projects.workspace_id -> workspaces.id
+projects.parent_id -> projects.id
+tasks.workspace_id -> workspaces.id
+tasks.project_id -> projects.id
+wiki_notes.workspace_id -> workspaces.id
+wiki_notes.project_id -> projects.id
+wiki_revisions.note_id -> wiki_notes.id
+dream_proposals.workspace_id -> workspaces.id
+dream_proposals.source_note_id -> wiki_notes.id
+agent_sessions.workspace_id -> workspaces.id
+agent_sessions.project_id -> projects.id

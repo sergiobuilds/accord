@@ -1,0 +1,498 @@
+namespace accord_blood
+
+// ---------- 헬스 · 기능 플래그 · 인증 · 사용자 · 워크스페이스 · 설정 · 토큰 ----------
+
+pub fn handle_health() -> http.Response needs { sql.Db } {
+    let one: i64 = db_i64_one("select 1::bigint as v", []) catch { e => return db_err_resp(e) }
+    json_resp(200u16, "{\"ok\":true,\"db\":${if one == 1i64 { "true" } else { "false" }},\"engine\":\"blood/0.0.30\"}")
+}
+
+pub fn handle_features() -> http.Response needs { std.sys.Env } {
+    let vault: bool = !(std.sys.Env.var("ACCORD_VAULT_DIR") ?? "").trim().is_empty()
+    json_resp(200u16, "{\"engine\":\"blood/0.0.30\",\"vaultConfigured\":${if vault { "true" } else { "false" }}}")
+}
+
+pub fn handle_auth_options() -> http.Response needs { sql.Db, std.sys.Env } {
+    let pub_url: str = std.sys.Env.var("ACCORD_PUBLIC_URL") ?? ""
+    let dev: bool = (std.sys.Env.var("ACCORD_DEV_LOGIN") ?? "0") == "1" && !pub_url.starts_with("https://")
+    let reg: bool = (std.sys.Env.var("ACCORD_ALLOW_SIGNUP") ?? "1") != "0"
+    let has_users: bool = db_bool_one("select exists(select 1 from users) as v", []) catch { _ => true }
+    let google: bool = false
+    let pw: bool = true
+    json_resp(200u16, "{\"google\":${if google { "true" } else { "false" }},\"password\":${if pw { "true" } else { "false" }},\"register\":${if reg { "true" } else { "false" }},\"dev\":${if dev { "true" } else { "false" }},\"hasUsers\":${if has_users { "true" } else { "false" }}}")
+}
+
+@derive(sql.Row)
+priv struct LoginUserRow {
+    pub id: str,
+    pub email: str,
+    pub display_name: str,
+    pub password_hash: str,
+    pub has_google: bool,
+}
+
+priv fn issue_session(user_id: str) -> Result<str, http.Response> needs { sql.Db, std.sys.Random } {
+    let tok: str = match random_token_b64(32u64) { .Ok(t) => t, .Err(r) => return .Err(r) }
+    let hash: Vec<u8> = sha256_bytes(tok)
+    let _ = sql.exec(
+        "insert into sessions (token_hash, user_id, expires_at) values ($1, $2::uuid, now() + interval '30 days')",
+        [sql.Val.Bytes(hash), sql.text(user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    .Ok(tok)
+}
+
+pub fn handle_register(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Random, crypto.Crypto } {
+    if (std.sys.Env.var("ACCORD_ALLOW_SIGNUP") ?? "1") == "0" {
+        return err_resp(403u16, "signup_disabled", "새 계정 가입이 비활성화되어 있어요")
+    }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let email: str = std.text.ascii_lower_str((j_str(body, "email") ?? "").trim())
+    let pw: str = j_str(body, "password") ?? ""
+    let dname: str = (j_str(body, "displayName") ?? "").trim().clone()
+    let email_parts: Vec<str> = email.split("@")
+    if email.is_empty() || email.len() > 200u64 || email_parts.len() != 2u64 || email_parts[0u64].is_empty() || email_parts[1u64].is_empty() {
+        return err_resp(422u16, "invalid", "Please enter a valid email address")
+    }
+    if pw.len() < 8u64 || pw.len() > 128u64 {
+        return err_resp(422u16, "invalid", "Password must be 8-128 characters")
+    }
+    let name: str = if dname.is_empty() { email_parts[0u64].clone() } else { dname }
+    let hashed: str = hash_password_argon2(pw) catch { _ => return err_resp(500u16, "crypto", "Failed to hash password") }
+    let uid_opt: Option<str> = db_str_opt(
+        "insert into users (email, display_name, password_hash) values ($1, $2, $3) returning id::text as v",
+        [sql.text(email), sql.text(name), sql.text(hashed)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(uid) = uid_opt else { return err_resp(500u16, "db", "Failed to create account") }
+
+    let personal_taken: bool = db_bool_one("select exists(select 1 from workspaces where slug = 'personal') as v", []) catch { _ => true }
+    let ws_slug: str = if !personal_taken {
+        "personal"
+    } else {
+        let suf: str = match random_token_b64(6u64) { .Ok(t) => std.text.ascii_lower_str(t).replace("_", "").replace("-", ""), .Err(r) => return r }
+        "personal-${suf}"
+    }
+    let ws_id: str = db_str_opt(
+        "insert into workspaces (slug, name, kind, position) values ($1, 'Personal', 'personal', coalesce((select max(position) + 1 from workspaces), 0)) returning id::text as v",
+        [sql.text(ws_slug)],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    let _ = sql.exec("insert into workspace_members (workspace_id, user_id, role) values ($1::uuid, $2::uuid, 'owner')", [sql.text(ws_id), sql.text(uid)]) catch { _ => 0i64 }
+    let _ = sql.exec(
+        "insert into wiki_notes (workspace_id, para_level, layer, entity_kind, immutable, path, title, content, tags, links, edited_by_kind, edited_by_name)
+         values
+         ($1::uuid, 'area', 'l1', 'core_context', false, '00-Briefing/Core Context.md', 'Core Context', '# Core Context\n\n## Roles & Direction\n\n- Record your core roles, priorities, and goals here.\n', array['l1','briefing'], '{}', 'human', $2),
+         ($1::uuid, 'area', 'l1', 'memory_briefing', false, '00-Briefing/Memory Briefing.md', 'Memory Briefing', '# Memory Briefing\n\n## Working Principles\n\n- Keep verified, reusable operating principles here (12,000-char budget).\n', array['l1','briefing'], '{}', 'human', $2)
+         on conflict do nothing",
+        [sql.text(ws_id), sql.text(name)],
+    ) catch { _ => 0i64 }
+    let tok: str = match issue_session(uid) { .Ok(t) => t, .Err(r) => return r }
+    let cookie: str = session_cookie_hdr(tok, is_secure_req(req))
+    let me_json: str = "{\"id\":${std.json.encode(uid)},\"email\":${std.json.encode(email)},\"displayName\":${std.json.encode(name)},\"hasPassword\":true,\"hasGoogle\":false}"
+    json_resp_headers(201u16, me_json, cookie)
+}
+
+pub fn handle_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Random, crypto.Crypto } {
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let email: str = std.text.ascii_lower_str((j_str(body, "email") ?? "").trim())
+    let pw: str = j_str(body, "password") ?? ""
+    if email.is_empty() || pw.is_empty() || pw.len() > 128u64 {
+        return err_resp(401u16, "unauthorized", "이메일과 비밀번호를 확인해 주세요")
+    }
+    let row_opt: Option<LoginUserRow> = sql.query_opt<LoginUserRow>(
+        "select id::text as id, email, display_name, password_hash, (google_subject is not null) as has_google
+         from users where email = $1 and password_hash is not null",
+        [sql.text(email)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(u) = row_opt else {
+        dummy_argon2_verify(pw)
+        return err_resp(401u16, "unauthorized", "이메일과 비밀번호를 확인해 주세요")
+    }
+    if !verify_password_argon2(pw, u.password_hash) {
+        return err_resp(401u16, "unauthorized", "이메일과 비밀번호를 확인해 주세요")
+    }
+    let tok: str = match issue_session(u.id) { .Ok(t) => t, .Err(r) => return r }
+    let cookie: str = session_cookie_hdr(tok, is_secure_req(req))
+    let me_json: str = "{\"id\":${std.json.encode(u.id)},\"email\":${std.json.encode(u.email)},\"displayName\":${std.json.encode(u.display_name)},\"hasPassword\":true,\"hasGoogle\":${if u.has_google { "true" } else { "false" }}}"
+    json_resp_headers(200u16, me_json, cookie)
+}
+
+pub fn handle_dev_login(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env, std.sys.Random } {
+    let pub_url: str = std.sys.Env.var("ACCORD_PUBLIC_URL") ?? ""
+    if (std.sys.Env.var("ACCORD_DEV_LOGIN") ?? "0") != "1" || pub_url.starts_with("https://") {
+        return err_resp(404u16, "not_found", "not found")
+    }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let email: str = std.text.ascii_lower_str((j_str(body, "email") ?? "").trim())
+    let uid_opt: Option<str> = if email.is_empty() {
+        db_str_opt("select id::text as v from users order by created_at asc limit 1", []) catch { e => return db_err_resp(e) }
+    } else {
+        db_str_opt("select id::text as v from users where email = $1", [sql.text(email)]) catch { e => return db_err_resp(e) }
+    }
+    let .Some(uid) = uid_opt else { return err_resp(401u16, "unauthorized", "사용자를 찾을 수 없어요") }
+    let tok: str = match issue_session(uid) { .Ok(t) => t, .Err(r) => return r }
+    let me_j: str = db_json_one(
+        "select jsonb_build_object('id', id, 'email', email, 'displayName', display_name, 'hasPassword', password_hash is not null, 'hasGoogle', google_subject is not null)::text as j from users where id = $1::uuid",
+        [sql.text(uid)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp_headers(200u16, me_j, session_cookie_hdr(tok, is_secure_req(req)))
+}
+
+pub fn handle_logout(req: http.Request) -> http.Response needs { sql.Db, std.sys.Env } {
+    if cookie_token_from(req) is .Some(tok) {
+        let hash: Vec<u8> = sha256_bytes(tok)
+        let _ = sql.exec("delete from sessions where token_hash = $1", [sql.Val.Bytes(hash)]) catch { _ => 0i64 }
+    }
+    no_content_headers(clear_cookie_hdr(is_secure_req(req)))
+}
+
+pub fn handle_me_get(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object('id', id, 'email', email, 'displayName', display_name, 'hasPassword', password_hash is not null, 'hasGoogle', google_subject is not null)::text as j from users where id = $1::uuid",
+        [sql.text(user.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_me_patch(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "displayName") ?? "").trim().clone()
+    if name.is_empty() || name.len() > 240u64 {
+        return err_resp(422u16, "invalid", "이름을 1~80자로 써 주세요")
+    }
+    let _ = sql.exec("update users set display_name = $2 where id = $1::uuid", [sql.text(user.id), sql.text(name)]) catch { e => return db_err_resp(e) }
+    let j: str = db_json_one(
+        "select jsonb_build_object('id', id, 'email', email, 'displayName', display_name, 'hasPassword', password_hash is not null, 'hasGoogle', google_subject is not null)::text as j from users where id = $1::uuid",
+        [sql.text(user.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_change_password(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random, crypto.Crypto } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let new_pw: str = j_str(body, "newPassword") ?? ""
+    if new_pw.len() < 8u64 || new_pw.len() > 128u64 {
+        return err_resp(422u16, "invalid", "새 비밀번호는 8~128자로 써 주세요")
+    }
+    let existing: Option<str> = db_str_opt("select password_hash as v from users where id = $1::uuid and password_hash is not null", [sql.text(user.id)]) catch { e => return db_err_resp(e) }
+    if existing is .Some(h) {
+        let cur: str = j_str(body, "currentPassword") ?? ""
+        if !verify_password_argon2(cur, h) {
+            return err_resp(422u16, "invalid", "현재 비밀번호가 맞지 않아요")
+        }
+    }
+    let hashed: str = hash_password_argon2(new_pw) catch { _ => return err_resp(500u16, "crypto", "비밀번호 해시 실패") }
+    let _ = sql.exec("update users set password_hash = $2 where id = $1::uuid", [sql.text(user.id), sql.text(hashed)]) catch { e => return db_err_resp(e) }
+    if cookie_token_from(req) is .Some(cur_tok) {
+        let cur_hash: Vec<u8> = sha256_bytes(cur_tok)
+        let _ = sql.exec("delete from sessions where user_id = $1::uuid and token_hash <> $2", [sql.text(user.id), sql.Val.Bytes(cur_hash)]) catch { _ => 0i64 }
+    }
+    no_content_resp()
+}
+
+// ---------- 사용자 설정 (/api/me/settings) ----------
+
+pub fn handle_settings_get(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let row_opt: Option<str> = db_json_opt(
+        "select jsonb_build_object(
+            'theme', theme, 'sidebarCollapsed', sidebar_collapsed, 'workHours', work_hours,
+            'triageTimes', triage_times, 'monthToggles', month_toggles, 'startPage', start_page,
+            'weekStartsOn', week_starts_on, 'wikiUrl', wiki_url, 'version', version
+         )::text as j from user_settings where user_id = $1::uuid",
+        [sql.text(user.id)],
+    ) catch { e => return db_err_resp(e) }
+    if row_opt is .Some(j) { return json_resp(200u16, j) }
+    json_resp(200u16, "{\"theme\":\"system\",\"sidebarCollapsed\":false,\"workHours\":{\"days\":[1,2,3,4,5],\"start\":\"09:00\",\"end\":\"18:00\"},\"triageTimes\":[\"08:30\",\"21:30\"],\"monthToggles\":{\"tasks\":true,\"events\":true,\"records\":true},\"startPage\":\"day\",\"weekStartsOn\":0,\"wikiUrl\":\"\",\"version\":0}")
+}
+
+pub fn handle_settings_put(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let theme: Option<str> = j_str(body, "theme")
+    let sb: Option<bool> = j_bool(body, "sidebarCollapsed")
+    let wh: Option<str> = j_raw(body, "workHours")
+    let tt: Option<str> = j_raw(body, "triageTimes")
+    let mt: Option<str> = j_raw(body, "monthToggles")
+    let sp: Option<str> = j_str(body, "startPage")
+    let wso: Option<i64> = j_int(body, "weekStartsOn")
+    let wurl_raw: Option<str> = j_str(body, "wikiUrl")
+    let wurl: Option<str> = if wurl_raw is .Some(raw_u) {
+        let trimmed_u: str = raw_u.trim().clone()
+        if !trimmed_u.is_empty() && !trimmed_u.starts_with("http://") && !trimmed_u.starts_with("https://") {
+            return err_resp(422u16, "invalid", "wikiUrl must start with http:// or https://")
+        }
+        .Some(trimmed_u)
+    } else {
+        .None
+    }
+
+    let j: str = db_json_one(
+        "insert into user_settings (user_id, theme, sidebar_collapsed, work_hours, triage_times, month_toggles, start_page, week_starts_on, wiki_url, version)
+         values (
+            $1::uuid,
+            coalesce($2, 'system'),
+            coalesce($3, false),
+            coalesce($4::jsonb, '{\"days\":[1,2,3,4,5],\"start\":\"09:00\",\"end\":\"18:00\"}'::jsonb),
+            coalesce($5::jsonb, '[\"08:30\",\"21:30\"]'::jsonb),
+            coalesce($6::jsonb, '{\"tasks\":true,\"events\":true,\"records\":true}'::jsonb),
+            coalesce($7, 'day'),
+            coalesce($8::smallint, 0),
+            coalesce($9, ''),
+            1
+         )
+         on conflict (user_id) do update set
+            theme = coalesce($2, user_settings.theme),
+            sidebar_collapsed = coalesce($3, user_settings.sidebar_collapsed),
+            work_hours = coalesce($4::jsonb, user_settings.work_hours),
+            triage_times = coalesce($5::jsonb, user_settings.triage_times),
+            month_toggles = coalesce($6::jsonb, user_settings.month_toggles),
+            start_page = coalesce($7, user_settings.start_page),
+            week_starts_on = coalesce($8::smallint, user_settings.week_starts_on),
+            wiki_url = coalesce($9, user_settings.wiki_url),
+            updated_at = now(),
+            version = user_settings.version + 1
+         returning jsonb_build_object(
+            'theme', theme, 'sidebarCollapsed', sidebar_collapsed, 'workHours', work_hours,
+            'triageTimes', triage_times, 'monthToggles', month_toggles, 'startPage', start_page,
+            'weekStartsOn', week_starts_on, 'wikiUrl', wiki_url, 'version', version
+         )::text as j",
+        [
+            sql.text(user.id),
+            sql_opt_text(theme),
+            sql_opt_bool(sb),
+            sql_opt_text(wh),
+            sql_opt_text(tt),
+            sql_opt_text(mt),
+            sql_opt_text(sp),
+            sql_opt_int(wso),
+            sql_opt_text(wurl),
+        ],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+// ---------- 워크스페이스 · 구성원 · 초대 · 내보내기 ----------
+
+pub fn handle_workspaces_list(req: http.Request) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    let scoped: Option<str> = user.scoped_workspace_id
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', w.id, 'slug', w.slug, 'name', w.name, 'locked', w.locked, 'kind', w.kind, 'role', m.role,
+            'unread', (select count(*) from notifications n where n.workspace_id = w.id and n.user_id = $1::uuid and n.read_at is null and n.hidden_at is null)
+         ) order by w.position, w.created_at), '[]'::jsonb)::text as j
+         from workspaces w
+         join workspace_members m on m.workspace_id = w.id and m.user_id = $1::uuid
+         where ($2::uuid is null or w.id = $2::uuid)",
+        [sql.text(user.id), sql_opt_text(scoped)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_workspaces_create(req: http.Request) -> http.Response needs { sql.Db, std.sys.Random } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: str = (j_str(body, "name") ?? "").trim().clone()
+    if name.is_empty() || name.len() > 120u64 {
+        return err_resp(422u16, "invalid", "워크스페이스 이름을 1~40자로 써 주세요")
+    }
+    let rnd_slug: str = match random_token_b64(6u64) { .Ok(t) => std.text.ascii_lower_str(t).replace("_", "").replace("-", ""), .Err(r) => return r }
+    let slug: str = "ws-${rnd_slug}"
+    let ws_id: str = db_str_opt(
+        "insert into workspaces (slug, name, kind, position)
+         values ($1, $2, 'team', (select coalesce(max(position), 0) + 1 from workspaces))
+         returning id::text as v",
+        [sql.text(slug), sql.text(name)],
+    ) catch { e => return db_err_resp(e) } ?? ""
+    let _ = sql.exec("insert into workspace_members (workspace_id, user_id, role) values ($1::uuid, $2::uuid, 'owner')", [sql.text(ws_id), sql.text(user.id)]) catch { e => return db_err_resp(e) }
+    let j: str = db_json_one(
+        "select jsonb_build_object('id', id, 'slug', slug, 'name', name, 'locked', locked, 'kind', kind, 'role', 'owner', 'unread', 0)::text as j from workspaces where id = $1::uuid",
+        [sql.text(ws_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_workspace_patch(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return r }
+    if require_session_user(user) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let name: Option<str> = j_str(body, "name")
+    let locked: Option<bool> = j_bool(body, "locked")
+    let j_opt: Option<str> = db_json_opt(
+        "update workspaces w set
+            name = coalesce(nullif(trim($3), ''), w.name),
+            locked = coalesce($4, w.locked)
+         from workspace_members m
+         where m.workspace_id = w.id and m.user_id = $2::uuid and m.role = 'owner' and w.slug = $1
+         returning jsonb_build_object('id', w.id, 'slug', w.slug, 'name', w.name, 'locked', w.locked, 'kind', w.kind, 'role', m.role, 'unread', 0)::text as j",
+        [sql.text(slug), sql.text(user.id), sql_opt_text(name), sql_opt_bool(locked)],
+    ) catch { e => return db_err_resp(e) }
+    let .Some(j) = j_opt else { return err_resp(403u16, "forbidden", "소유자만 바꿀 수 있어요") }
+    json_resp(200u16, j)
+}
+
+pub fn handle_members_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'userId', u.id, 'displayName', u.display_name, 'email', u.email, 'role', m.role, 'isMe', u.id = $2::uuid
+         ) order by (m.role = 'owner') desc, u.display_name, u.email), '[]'::jsonb)::text as j
+         from workspace_members m join users u on u.id = m.user_id
+         where m.workspace_id = $1::uuid",
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_invites_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'email', email, 'role', role, 'createdAt', created_at
+         ) order by created_at desc), '[]'::jsonb)::text as j
+         from workspace_invites
+         where workspace_id = $1::uuid and accepted_at is null and revoked_at is null",
+        [sql.text(ws.id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_invites_create(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    let ws_kind: str = db_str_opt("select kind as v from workspaces where id = $1::uuid", [sql.text(ws.id)]) catch { e => return db_err_resp(e) } ?? "personal"
+    if ws_kind != "team" { return err_resp(422u16, "invalid", "개인 워크스페이스에는 구성원을 초대할 수 없어요") }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let email: str = std.text.ascii_lower_str((j_str(body, "email") ?? "").trim())
+    let raw_role: str = j_str(body, "role") ?? "member"
+    let role: str = if raw_role == "owner" { "owner" } else { "member" }
+    if email.is_empty() || !email.contains("@") { return err_resp(422u16, "invalid", "올바른 이메일을 입력해 주세요") }
+    let existing_uid: Option<str> = db_str_opt("select id::text as v from users where email = $1", [sql.text(email)]) catch { e => return db_err_resp(e) }
+    if existing_uid is .Some(uid) {
+        let added: i64 = sql.exec(
+            "insert into workspace_members (workspace_id, user_id, role) values ($1::uuid, $2::uuid, $3) on conflict do nothing",
+            [sql.text(ws.id), sql.text(uid), sql.text(role)],
+        ) catch { e => return db_err_resp(e) }
+        if added > 0i64 { return json_resp(201u16, "{\"status\":\"added\"}") }
+        return json_resp(200u16, "{\"status\":\"already\"}")
+    }
+    let _ = sql.exec(
+        "insert into workspace_invites (workspace_id, email, role, invited_by) values ($1::uuid, $2, $3, $4::uuid)",
+        [sql.text(ws.id), sql.text(email), sql.text(role), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, "{\"status\":\"invited\"}")
+}
+
+pub fn handle_invites_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let _ = sql.exec("update workspace_invites set revoked_at = now() where id = $1::uuid and workspace_id = $2::uuid", [sql.text(id), sql.text(ws.id)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_member_patch(req: http.Request, slug: str, uid: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    if !is_uuid(uid) { return err_resp(404u16, "not_found", "not found") }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let role: str = if j_str(body, "role") == .Some("owner") { "owner" } else { "member" }
+    let _ = sql.exec("update workspace_members set role = $3 where workspace_id = $1::uuid and user_id = $2::uuid", [sql.text(ws.id), sql.text(uid), sql.text(role)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_member_delete(req: http.Request, slug: str, uid: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if require_owner_ws(ws) is .Err(r) { return r }
+    if !is_uuid(uid) || uid == ws.user_id { return err_resp(422u16, "invalid", "본인은 제거할 수 없어요") }
+    let _ = sql.exec("delete from workspace_members where workspace_id = $1::uuid and user_id = $2::uuid", [sql.text(ws.id), sql.text(uid)]) catch { e => return db_err_resp(e) }
+    no_content_resp()
+}
+
+pub fn handle_export(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object(
+            'exportedAt', now(),
+            'workspace', $2::text,
+            'roles', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from life_roles x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'values', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from core_values x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'missions', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from mission_versions x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'directionNotes', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from direction_notes x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'goals', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from goals x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'compassWeeks', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from compass_weeks x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'compassGoals', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from compass_goals x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'projects', coalesce((select jsonb_agg(to_jsonb(p) - 'workspace_id') from projects p where p.workspace_id = $1::uuid and can_access_project($1::uuid, p.id, $3::uuid)), '[]'::jsonb),
+            'wikiNotes', coalesce((select jsonb_agg(to_jsonb(n) - 'workspace_id') from wiki_notes n where n.workspace_id = $1::uuid and (n.project_id is null or can_access_project($1::uuid, n.project_id, $3::uuid))), '[]'::jsonb),
+            'tasks', coalesce((select jsonb_agg(to_jsonb(t) - 'workspace_id') from tasks t where t.workspace_id = $1::uuid and (t.project_id is null or can_access_project($1::uuid, t.project_id, $3::uuid))), '[]'::jsonb),
+            'events', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from events x where x.workspace_id = $1::uuid), '[]'::jsonb),
+            'records', coalesce((select jsonb_agg(to_jsonb(x) - 'workspace_id') from records x where x.workspace_id = $1::uuid), '[]'::jsonb)
+         )::text as j",
+        [sql.text(ws.id), sql.text(slug), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+// ---------- 에이전트 · CLI / MCP 동기화 토큰 ----------
+
+pub fn handle_sync_tokens_list(req: http.Request, slug: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    let j: str = db_json_one(
+        "select jsonb_build_object('tokens', coalesce(jsonb_agg(jsonb_build_object(
+            'id', id, 'label', label, 'scope', scope, 'createdAt', created_at,
+            'expiresAt', expires_at, 'lastUsedAt', last_used_at, 'revokedAt', revoked_at
+         ) order by created_at desc), '[]'::jsonb))::text as j
+         from sync_tokens where workspace_id = $1::uuid and user_id = $2::uuid",
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(200u16, j)
+}
+
+pub fn handle_sync_tokens_create(req: http.Request, slug: str) -> http.Response needs { sql.Db, std.sys.Random } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    let body: std.json.Value = match parse_json_body(req) { .Ok(v) => v, .Err(r) => return r }
+    let label: str = (j_str(body, "label") ?? "").trim().clone()
+    let days: i64 = j_int(body, "expiresInDays") ?? 90i64
+    let scope: str = j_str(body, "scope") ?? "write"
+    if label.is_empty() || (scope != "read" && scope != "write") || days < 1i64 || days > 365i64 {
+        return err_resp(422u16, "invalid", "토큰 이름·권한·만료일을 확인해 주세요")
+    }
+    let raw_tok_body: str = match random_token_b64(32u64) { .Ok(t) => t, .Err(r) => return r }
+    let raw_tok: str = "acc_sync_${raw_tok_body}"
+    let hash: Vec<u8> = sha256_bytes(raw_tok)
+    let j: str = db_json_one(
+        "insert into sync_tokens (workspace_id, user_id, label, token_hash, expires_at, scope)
+         values ($1::uuid, $2::uuid, $3, $4, now() + make_interval(days => $5::int), $6)
+         returning jsonb_build_object('id', id, 'label', label, 'scope', scope, 'token', $7::text, 'expiresAt', expires_at)::text as j",
+        [sql.text(ws.id), sql.text(ws.user_id), sql.text(label), sql.Val.Bytes(hash), sql.int(days), sql.text(scope), sql.text(raw_tok)],
+    ) catch { e => return db_err_resp(e) }
+    json_resp(201u16, j)
+}
+
+pub fn handle_sync_tokens_delete(req: http.Request, slug: str, id: str) -> http.Response needs { sql.Db } {
+    let ws: WsCtx = match resolve_ws(req, slug) { .Ok(w) => w, .Err(r) => return r }
+    if require_session_ws(ws) is .Err(r) { return r }
+    if !is_uuid(id) { return err_resp(404u16, "not_found", "not found") }
+    let n: i64 = sql.exec(
+        "update sync_tokens set revoked_at = now() where id = $1::uuid and workspace_id = $2::uuid and user_id = $3::uuid and revoked_at is null",
+        [sql.text(id), sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return db_err_resp(e) }
+    if n == 0i64 { return err_resp(404u16, "not_found", "not found") }
+    no_content_resp()
+}

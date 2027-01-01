@@ -1,0 +1,56 @@
+/* 설정 화면 스타일. 색·크기는 design/tokens.css 토큰만 쓴다. */
+
+.st-card { border: 1px solid var(--border); border-radius: var(--radius-12); background: var(--surface); padding: 14px 16px; }
+.st-h3 { margin: 0 0 10px; font-size: var(--fs-12-5); font-weight: var(--fw-heading); color: var(--text-secondary); }
+.st-row { display: grid; grid-template-columns: 120px minmax(0, 1fr) auto; align-items: center; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border-subtle); font-size: var(--fs-12-5); color: var(--text-primary); }
+.st-label { color: var(--text-muted); font-size: var(--fs-11-5); }
+.st-inline { display: inline-flex; align-items: center; gap: 6px; }
+.st-wrap { flex-wrap: wrap; }
+.st-inline .field[type="time"] { width: 128px; height: var(--control-h); }
+.st-row-end .hint { font-size: var(--fs-11); }
+.card-head.st-head { justify-content: flex-start; flex-wrap: wrap; gap: 6px 10px; }
+.st-head .team-meta { white-space: normal; overflow: visible; }
+.st-head .btn, .st-head .pill { margin-left: auto; }
+.st-head .card-title + .pill { margin-left: 0; }
+
+.st-member { display: grid; grid-template-columns: 26px minmax(0, 1fr) 120px 80px 28px; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--border-subtle); font-size: var(--fs-12); color: var(--text-secondary); }
+.card-head + .st-member { border-top: 0; }
+.st-avatar { width: 24px; height: 24px; border-radius: 50%; background: var(--surface-2); color: var(--text-secondary); font-size: var(--fs-10-5); font-weight: var(--fw-strong); display: flex; align-items: center; justify-content: center; }
+.st-member-name { display: flex; flex-direction: column; min-width: 0; }
+.st-member-name b { font-weight: var(--fw-semibold); color: var(--text-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-member-name span { font-size: var(--fs-10-5); color: var(--text-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.st-more { justify-self: center; }
+.st-later { margin: 0; padding: 8px 14px; font-size: var(--fs-11); color: var(--text-muted); border-top: 1px solid var(--border-subtle); }
+.st-card .st-later { padding: 0 0 8px; border-top: 0; }
+.st-note { padding: 8px 14px; border-top: 1px solid var(--border); background: var(--surface-3); font-size: var(--fs-11); color: var(--text-secondary); }
+
+.st-conn { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--border-subtle); font-size: var(--fs-12-5); color: var(--text-primary); }
+.card-head + .st-conn { border-top: 0; }
+.st-conn-desc { margin-left: 8px; font-size: var(--fs-11); color: var(--text-muted); }
+.st-conn.is-off > span:first-child { color: var(--text-secondary); }
+
+/* 추가 양식(초대·토큰 발급 등) */
+.sc-actions { display: flex; gap: 6px; }
+.sc-add { display: flex; flex-direction: column; gap: 8px; padding: 10px 14px; border-top: 1px solid var(--border-subtle); }
+.sc-form { display: flex; flex-wrap: wrap; gap: 8px; align-items: flex-end; }
+.sc-form label { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-11); color: var(--text-subtle); }
+.sc-form > .hint { flex-basis: 100%; }
+.sc-add .st-later { padding: 0; border-top: 0; }
+
+/* 휴대폰 폭: 이름 칸을 줄이고, 셋째 칸(단추·고르기)은 아랫줄로 내린다. */
+@media (max-width: 520px) {
+  .st-row { grid-template-columns: 88px minmax(0, 1fr); row-gap: 6px; }
+  .st-row > :nth-child(3) { grid-column: 2 / -1; justify-self: start; }
+  .st-inline { flex-wrap: wrap; }
+  .st-inline .field[type="time"] { flex-shrink: 0; }
+  .st-member { grid-template-columns: 26px minmax(0, 1fr) auto auto 24px; gap: 8px; padding: 8px 12px; }
+}
+
+.sc-row { grid-template-columns: minmax(0, 1fr) auto auto; }
+.sc-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.sc-main .st-conn-desc { margin-left: 0; }
+.pill.sc-warn { background: none; border: 1px solid var(--danger-border); color: var(--danger); }
+.sc-token { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.sc-token code { font-size: var(--fs-11); overflow-wrap: anywhere; user-select: all; }
+.sc-add-row { display: flex; flex-wrap: wrap; gap: 6px; }
+.sc-token h4 { margin: 8px 0 0; font-size: var(--fs-12, 12px); color: var(--text-primary); }

@@ -1,0 +1,32 @@
+# Runs on public repositories to block personal emails, local device paths,
+# internal network addresses, and private conversation links in PRs and pushes.
+name: public-text
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+
+permissions:
+  contents: read
+
+jobs:
+  public-text:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan PR metadata, commit emails/messages, and diff
+        if: github.event_name == 'pull_request'
+        run: python3 scripts/check-public-text.py --base "origin/${{ github.base_ref }}"
+        env:
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+      - name: Scan pushed commit emails/messages and diff
+        if: github.event_name == 'push'
+        run: python3 scripts/check-public-text.py --base "${{ github.event.before }}"

@@ -1,0 +1,60 @@
+{
+  "root_files": [
+    ".dockerignore",
+    ".editorconfig",
+    ".env.example",
+    ".gitattributes",
+    ".gitignore",
+    "AGENTS.md",
+    "ARCHITECTURE.md",
+    "CHANGELOG.md",
+    "CLAUDE.md",
+    "CODE_OF_CONDUCT.md",
+    "CONTRIBUTING.md",
+    "Dockerfile",
+    "LICENSE",
+    "NOTICE",
+    "README.ko.md",
+    "README.md",
+    "SECURITY.md",
+    "THIRD_PARTY_NOTICES.md",
+    "TRADEMARK.md",
+    "docker-compose.yml",
+    "intent.md",
+    "llms.txt",
+    "package.json",
+    "pnpm-lock.yaml",
+    "pnpm-workspace.yaml"
+  ],
+  "root_directories": [
+    ".agents",
+    ".claude",
+    ".githooks",
+    ".github",
+    "design",
+    "docs",
+    "migrations",
+    "openspec",
+    "scripts",
+    "server",
+    "vendor",
+    "web",
+    "workflows"
+  ],
+  "owned_directories": {},
+  "test_paths": [
+    "(web|server|scripts)/.+"
+  ],
+  "code_paths": [
+    "(web|server|design|migrations|scripts|vendor|docs|openspec|workflows|\\.agents|\\.claude)/.+"
+  ],
+  "markdown_paths": [
+    "(docs|design|openspec|\\.github|\\.agents|\\.claude)/.+\\.md",
+    ".+/(README|AGENTS)\\.md",
+    "vendor/.+\\.md",
+    "(web|server|scripts)/.+\\.md"
+  ],
+  "mdx_paths": [
+    "docs/.+\\.mdx"
+  ]
+}

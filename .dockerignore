@@ -1,0 +1,17 @@
+.git
+.github
+.githooks
+.agents
+.claude
+node_modules
+web/node_modules
+web/dist
+web/coverage
+server/.blood
+server/accord-server
+server/*.o
+server/*.ll
+docs/generated
+pgdata
+.env
+*.log

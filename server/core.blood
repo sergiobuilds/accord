@@ -1,0 +1,659 @@
+namespace accord_blood
+
+// ---------- SQL 단일 스칼라 디코더 ----------
+
+@derive(sql.Row)
+pub struct JsonRow {
+    pub j: str,
+}
+
+@derive(sql.Row)
+pub struct StrRow {
+    pub v: str,
+}
+
+@derive(sql.Row)
+pub struct I64Row {
+    pub v: i64,
+}
+
+@derive(sql.Row)
+pub struct BoolRow {
+    pub v: bool,
+}
+
+pub fn db_json_one(q: str, params: [sql.Val]) -> str needs { sql.Db } fails { sql.Error } {
+    let row: JsonRow = sql.query_one<JsonRow>(q, params)?
+    row.j
+}
+
+pub fn db_json_opt(q: str, params: [sql.Val]) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row_opt: Option<JsonRow> = sql.query_opt<JsonRow>(q, params)?
+    if row_opt is .Some(r) {
+        return .Some(r.j)
+    }
+    .None
+}
+
+pub fn db_str_opt(q: str, params: [sql.Val]) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let row_opt: Option<StrRow> = sql.query_opt<StrRow>(q, params)?
+    if row_opt is .Some(r) {
+        return .Some(r.v)
+    }
+    .None
+}
+
+pub fn db_i64_one(q: str, params: [sql.Val]) -> i64 needs { sql.Db } fails { sql.Error } {
+    let row: I64Row = sql.query_one<I64Row>(q, params)?
+    row.v
+}
+
+pub fn db_bool_one(q: str, params: [sql.Val]) -> bool needs { sql.Db } fails { sql.Error } {
+    let row: BoolRow = sql.query_one<BoolRow>(q, params)?
+    row.v
+}
+
+pub fn sql_opt_text(opt: Option<str>) -> sql.Val {
+    if opt is .Some(v) {
+        return sql.text(v)
+    }
+    sql.null()
+}
+
+pub fn sql_opt_int(opt: Option<i64>) -> sql.Val {
+    if opt is .Some(v) {
+        return sql.int(v)
+    }
+    sql.null()
+}
+
+pub fn sql_opt_bool(opt: Option<bool>) -> sql.Val {
+    if opt is .Some(v) {
+        return sql.bool(v)
+    }
+    sql.null()
+}
+
+// ---------- HTTP 응답 도우미 ----------
+
+pub fn base_headers() -> str {
+    "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nReferrer-Policy: same-origin\r\n"
+}
+
+pub fn json_resp(status: u16, body: str) -> http.Response {
+    http.Response {
+        status: status,
+        content_type: "application/json; charset=utf-8",
+        headers: base_headers(),
+        body: .Text(body.clone()),
+    }
+}
+
+pub fn json_resp_headers(status: u16, body: str, extra_headers: str) -> http.Response {
+    let h: str = base_headers()
+    h.push(extra_headers)
+    http.Response {
+        status: status,
+        content_type: "application/json; charset=utf-8",
+        headers: h,
+        body: .Text(body.clone()),
+    }
+}
+
+pub fn no_content_resp() -> http.Response {
+    http.Response {
+        status: 204u16,
+        content_type: "",
+        headers: base_headers(),
+        body: .Empty,
+    }
+}
+
+pub fn no_content_headers(extra_headers: str) -> http.Response {
+    let h: str = base_headers()
+    h.push(extra_headers)
+    http.Response {
+        status: 204u16,
+        content_type: "",
+        headers: h,
+        body: .Empty,
+    }
+}
+
+pub fn err_resp(status: u16, code: str, message: str) -> http.Response {
+    let body: str = "{\"error\":{\"code\":${std.json.encode(code)},\"message\":${std.json.encode(message)}}}"
+    json_resp(status, body)
+}
+
+pub fn db_err_resp(e: sql.Error) -> http.Response {
+    let msg: str = std.text.show(e)
+    if msg.contains("23505") || msg.contains("unique") || msg.contains("duplicate") {
+        return err_resp(409u16, "conflict", "이미 같은 항목이 있어요")
+    }
+    if msg.contains("23503") || msg.contains("23514") || msg.contains("22P02") {
+        return err_resp(422u16, "invalid", "입력값을 다시 확인해 주세요")
+    }
+    err_resp(500u16, "db", "데이터베이스 오류가 발생했어요")
+}
+
+// ---------- 쿼리 파라미터 & URL 파싱 ----------
+
+pub fn query_param(query: str, name: str) -> Option<str> {
+    if query.is_empty() {
+        return .None
+    }
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq_opt: Option<u64> = try pair.find("=")
+        let .Some(eq) = eq_opt else {
+            if pair == name { return .Some("") }
+            continue
+        }
+        let k: str = pair[0u64..eq].clone()
+        if k == name {
+            let raw_v: str = pair[(eq + 1u64)..pair.len()].clone()
+            let dec: str = ""
+            std.enc.push_percent_decode_form_lossy(mut dec, raw_v)
+            return .Some(dec)
+        }
+    }
+    .None
+}
+
+pub fn query_bool(query: str, name: str) -> bool {
+    if query_param(query, name) is .Some(v) {
+        return v == "true" || v == "1"
+    }
+    false
+}
+
+pub fn path_segments(path: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for seg in path.split("/") {
+        if !seg.is_empty() {
+            out.push(seg.clone())
+        }
+    }
+    out
+}
+
+priv fn is_hex_byte(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+pub fn is_uuid(s: str) -> bool {
+    if s.len() != 36u64 { return false }
+    for i in 0u64..36u64 {
+        let b: u8 = s.byte(i)
+        if i == 8u64 || i == 13u64 || i == 18u64 || i == 23u64 {
+            if b != '-' { return false }
+        } else if !is_hex_byte(b) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn escape_ilike(s: str) -> str {
+    s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+}
+
+pub fn truncate_utf8(s: str, max_bytes: u64) -> str {
+    if s.len() <= max_bytes { return s.clone() }
+    let end: u64 = max_bytes
+    while end > 0u64 && (s.byte(end) & 0xC0u8) == 0x80u8 {
+        end -= 1u64
+    }
+    s[0u64..end].clone()
+}
+
+// ---------- 요청 JSON 파싱 도우미 (std.json.Value) ----------
+
+pub fn req_body_str(req: http.Request) -> str {
+    std.text.from_utf8_slice(req.body_bytes()) catch { _ => "" }
+}
+
+pub fn parse_json_body(req: http.Request) -> Result<std.json.Value, http.Response> {
+    let raw: str = req_body_str(req)
+    if raw.trim().is_empty() {
+        return .Ok(std.json.decode<std.json.Value>("{}") catch { _ => return .Err(err_resp(400u16, "bad_json", "잘못된 JSON")) })
+    }
+    let parsed: Result<std.json.Value, std.json.Bad> = try std.json.decode<std.json.Value>(raw)
+    if parsed is .Ok(v) {
+        return .Ok(v)
+    }
+    .Err(err_resp(400u16, "bad_json", "JSON 형식이 올바르지 않아요"))
+}
+
+pub fn j_get(obj: std.json.Value, key: str) -> Option<std.json.Value> {
+    match obj {
+        .Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if keys[i] == key {
+                    return .Some(values[i].clone())
+                }
+            }
+            .None
+        }
+        _ => .None
+    }
+}
+
+pub fn j_has(obj: std.json.Value, key: str) -> bool {
+    j_get(obj, key).is_some()
+}
+
+pub fn j_str(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = j_get(obj, key) else { return .None }
+    match v {
+        .Str { value } => .Some(value.clone()),
+        _ => .None
+    }
+}
+
+pub fn j_int(obj: std.json.Value, key: str) -> Option<i64> {
+    let .Some(v) = j_get(obj, key) else { return .None }
+    match v {
+        .Number { value } => {
+            let s: str = value.text.clone()
+            let n: Option<i64> = try std.num.parse_i64(s)
+            n
+        }
+        _ => .None
+    }
+}
+
+pub fn j_bool(obj: std.json.Value, key: str) -> Option<bool> {
+    let .Some(v) = j_get(obj, key) else { return .None }
+    match v {
+        .Bool { value } => .Some(value),
+        _ => .None
+    }
+}
+
+pub fn j_raw(obj: std.json.Value, key: str) -> Option<str> {
+    let .Some(v) = j_get(obj, key) else { return .None }
+    .Some(std.json.encode(v))
+}
+
+pub fn j_str_list(obj: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(v) = j_get(obj, key) else { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                match items[i] {
+                    .Str { value } => out.push(value.clone()),
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+pub fn j_val_list(obj: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    let .Some(v) = j_get(obj, key) else { return out }
+    match v {
+        .List { items } => {
+            for i in 0u64..items.len() {
+                out.push(items[i].clone())
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+// ---------- 암호화 · 해시 · Argon2id (AWS-LC) ----------
+
+pub fn sha256_bytes(s: str) -> Vec<u8> {
+    let arr: [u8; 32] = std.crypto.sha256(std.bytes.of_str(s))
+    let out: Vec<u8> = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 {
+        out.push(arr[i])
+    }
+    out
+}
+
+pub fn is_valid_ymd(s: str) -> bool {
+    if s.len() != 10u64 { return false }
+    if s.byte(4u64) != '-' || s.byte(7u64) != '-' { return false }
+    for i in 0u64..10u64 {
+        if i == 4u64 || i == 7u64 { continue }
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' { return false }
+    }
+    true
+}
+
+pub fn random_token_b64(num_bytes: u64) -> Result<str, http.Response> needs { std.sys.Random } {
+    let buf: Vec<u8> = std.sys.Random.bytes(num_bytes) catch { _ => return .Err(err_resp(500u16, "rng_failed", "보안 난수 생성에 실패했어요")) }
+    if buf.len() != num_bytes {
+        return .Err(err_resp(500u16, "rng_failed", "보안 난수 생성에 실패했어요"))
+    }
+    .Ok(std.enc.base64_str(buf, .UrlNoPad))
+}
+
+pub fn hash_password_argon2(password: str) -> str needs { std.sys.Random, crypto.Crypto } fails { crypto.Error, std.os.Errno } {
+    let salt: Vec<u8> = std.sys.Random.bytes(16u64)?
+    let params: crypto.argon2.Params = crypto.argon2.Params {
+        mem_kib: 19_456u32,
+        iterations: 2u32,
+        parallelism: 1u32,
+        variant: .Argon2id,
+    }
+    let digest: Vec<u8> = crypto.argon2.hash(std.bytes.of_str(password), salt, params, 32u64)?
+    let salt_b64: str = std.enc.base64_str(salt, .StandardNoPad)
+    let hash_b64: str = std.enc.base64_str(digest, .StandardNoPad)
+    "$$argon2id$$v=19$$m=19456,t=2,p=1$$${salt_b64}$$${hash_b64}"
+}
+
+pub fn dummy_argon2_verify(password: str) needs { crypto.Crypto } {
+    let dummy_phc: str = "$$argon2id$$v=19$$m=19456,t=2,p=1$$AAAAAAAAAAAAAAAAAAAAAA$$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    let _ = verify_password_argon2(password, dummy_phc)
+}
+
+pub fn verify_password_argon2(password: str, phc: str) -> bool needs { crypto.Crypto } {
+    // PHC format: $argon2id$v=19$m=19456,t=2,p=1$<salt_b64>$<hash_b64>
+    let parts: Vec<str> = phc.split("$$")
+    if parts.len() != 6u64 { return false }
+    if !parts[0u64].is_empty() || parts[2u64] != "v=19" { return false }
+    let alg: str = parts[1u64].clone()
+    let variant: crypto.argon2.Variant = if alg == "argon2id" {
+        .Argon2id
+    } else if alg == "argon2i" {
+        .Argon2i
+    } else if alg == "argon2d" {
+        .Argon2d
+    } else {
+        return false
+    }
+    let mem_kib: u32 = 19_456u32
+    let iterations: u32 = 2u32
+    let parallelism: u32 = 1u32
+    let has_m: bool = false
+    let has_t: bool = false
+    let has_p: bool = false
+    for kv in parts[3u64].split(",") {
+        if kv.starts_with("m=") {
+            let n_opt: Option<u64> = try std.num.parse_u64(kv[2u64..kv.len()].clone())
+            let .Some(n) = n_opt else { return false }
+            if n == 0u64 || n > 262_144u64 { return false }
+            mem_kib = n.to_u32()
+            has_m = true
+        } else if kv.starts_with("t=") {
+            let n_opt: Option<u64> = try std.num.parse_u64(kv[2u64..kv.len()].clone())
+            let .Some(n) = n_opt else { return false }
+            if n == 0u64 || n > 32u64 { return false }
+            iterations = n.to_u32()
+            has_t = true
+        } else if kv.starts_with("p=") {
+            let n_opt: Option<u64> = try std.num.parse_u64(kv[2u64..kv.len()].clone())
+            let .Some(n) = n_opt else { return false }
+            if n == 0u64 || n > 16u64 { return false }
+            parallelism = n.to_u32()
+            has_p = true
+        } else {
+            return false
+        }
+    }
+    if !has_m || !has_t || !has_p {
+        return false
+    }
+    let salt: Vec<u8> = std.enc.base64_decode_vec_with(std.bytes.of_str(parts[4u64].clone()), .StandardNoPad, .Lenient) catch { _ => return false }
+    let expected: Vec<u8> = std.enc.base64_decode_vec_with(std.bytes.of_str(parts[5u64].clone()), .StandardNoPad, .Lenient) catch { _ => return false }
+    if expected.is_empty() { return false }
+    let params: crypto.argon2.Params = crypto.argon2.Params {
+        mem_kib: mem_kib,
+        iterations: iterations,
+        parallelism: parallelism,
+        variant: variant,
+    }
+    let actual: Vec<u8> = crypto.argon2.hash(std.bytes.of_str(password), salt, params, expected.len()) catch { _ => return false }
+    if actual.len() != expected.len() { return false }
+    let diff: u8 = 0u8
+    for i in 0u64..actual.len() {
+        diff = diff | (actual[i] ^ expected[i])
+    }
+    diff == 0u8
+}
+
+// ---------- 세션 쿠키 & 인증 컨텍스트 ----------
+
+pub struct AuthUser {
+    pub id: str,
+    pub scoped_workspace_id: Option<str>,
+    pub token_scope: Option<str>,
+}
+
+pub struct WsCtx {
+    pub id: str,
+    pub slug: str,
+    pub user_id: str,
+    pub scoped_token: bool,
+    pub token_scope: Option<str>,
+}
+
+pub fn require_session_user(u: AuthUser) -> Result<(), http.Response> {
+    if u.scoped_workspace_id.is_some() {
+        return .Err(err_resp(403u16, "forbidden", "세션 로그인이 필요해요"))
+    }
+    .Ok(())
+}
+
+pub fn require_write_user(u: AuthUser) -> Result<(), http.Response> {
+    if u.token_scope == .None || u.token_scope == .Some("write") {
+        return .Ok(())
+    }
+    .Err(err_resp(403u16, "forbidden", "읽기 전용 토큰으로는 수정할 수 없어요"))
+}
+
+pub fn require_session_ws(ws: WsCtx) -> Result<(), http.Response> {
+    if ws.scoped_token {
+        return .Err(err_resp(403u16, "forbidden", "세션 로그인이 필요해요"))
+    }
+    .Ok(())
+}
+
+pub fn require_write_ws(ws: WsCtx) -> Result<(), http.Response> {
+    if ws.token_scope == .None || ws.token_scope == .Some("write") {
+        return .Ok(())
+    }
+    .Err(err_resp(403u16, "forbidden", "읽기 전용 토큰으로는 수정할 수 없어요"))
+}
+
+pub fn require_owner_ws(ws: WsCtx) -> Result<(), http.Response> needs { sql.Db } {
+    let is_owner: bool = db_bool_one(
+        "select exists(select 1 from workspace_members where workspace_id = $1::uuid and user_id = $2::uuid and role = 'owner') as v",
+        [sql.text(ws.id), sql.text(ws.user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    if !is_owner {
+        return .Err(err_resp(403u16, "forbidden", "워크스페이스 소유자만 수행할 수 있어요"))
+    }
+    .Ok(())
+}
+
+pub fn cookie_token_from(req: http.Request) -> Option<str> {
+    let .Some(hdr) = req.header("cookie") else { return .None }
+    for part in hdr.split(";") {
+        let t: str = part.trim()
+        if t.starts_with("accord_session=") {
+            let v: str = t[15u64..t.len()].clone()
+            if !v.is_empty() { return .Some(v) }
+        }
+    }
+    .None
+}
+
+pub fn is_secure_req(req: http.Request) -> bool needs { std.sys.Env } {
+    if (std.sys.Env.var("ACCORD_SECURE_COOKIES") ?? "") == "1" { return true }
+    if (std.sys.Env.var("ACCORD_PUBLIC_URL") ?? "").starts_with("https://") { return true }
+    if (std.sys.Env.var("ACCORD_INSECURE_HTTP") ?? "") == "1" { return false }
+    if req.header("x-forwarded-proto") is .Some(p) {
+        let first_hop: str = p.split(",")[0u64].trim().clone()
+        if std.text.ascii_lower_str(first_hop) == "https" { return true }
+    }
+    false
+}
+
+pub fn session_cookie_hdr(token: str, secure: bool) -> str {
+    let sec: str = if secure { " Secure;" } else { "" }
+    "Set-Cookie: accord_session=${token}; Path=/; HttpOnly;${sec} SameSite=Lax; Max-Age=2592000\r\n"
+}
+
+pub fn clear_cookie_hdr(secure: bool) -> str {
+    let sec: str = if secure { " Secure;" } else { "" }
+    "Set-Cookie: accord_session=; Path=/; HttpOnly;${sec} SameSite=Lax; Max-Age=0\r\n"
+}
+
+@derive(sql.Row)
+priv struct SyncTokenLookup {
+    pub token_id: str,
+    pub user_id: str,
+    pub workspace_id: str,
+    pub scope: str,
+}
+
+priv fn resolve_cookie_user(req: http.Request) -> Result<Option<AuthUser>, http.Response> needs { sql.Db } {
+    if cookie_token_from(req) is .Some(tok) {
+        let hash: Vec<u8> = sha256_bytes(tok)
+        let uid_opt: Option<str> = db_str_opt(
+            "select user_id::text as v from sessions where token_hash = $1 and expires_at > now()",
+            [sql.Val.Bytes(hash)],
+        ) catch { e => return .Err(db_err_resp(e)) }
+        if uid_opt is .Some(uid) {
+            return .Ok(.Some(AuthUser {
+                id: uid,
+                scoped_workspace_id: .None,
+                token_scope: .None,
+            }))
+        }
+    }
+    .Ok(.None)
+}
+
+priv fn resolve_bearer_user(bearer: str) -> Result<Option<AuthUser>, http.Response> needs { sql.Db } {
+    if !bearer.starts_with("acc_sync_") {
+        return .Ok(.None)
+    }
+    let hash: Vec<u8> = sha256_bytes(bearer)
+    let row_opt: Option<SyncTokenLookup> = sql.query_opt<SyncTokenLookup>(
+        "select t.id::text as token_id, t.user_id::text as user_id, t.workspace_id::text as workspace_id, t.scope
+         from sync_tokens t
+         join workspace_members m on m.workspace_id = t.workspace_id and m.user_id = t.user_id
+         join workspaces w on w.id = t.workspace_id
+         where t.token_hash = $1 and t.revoked_at is null
+           and t.expires_at > now() and not w.locked",
+        [sql.Val.Bytes(hash)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    if row_opt is .Some(r) {
+        let _ = sql.exec("update sync_tokens set last_used_at = now() where id = $1::uuid", [sql.text(r.token_id)]) catch { _ => 0i64 }
+        return .Ok(.Some(AuthUser {
+            id: r.user_id,
+            scoped_workspace_id: .Some(r.workspace_id),
+            token_scope: .Some(r.scope),
+        }))
+    }
+    .Ok(.None)
+}
+
+pub fn resolve_user(req: http.Request) -> Result<AuthUser, http.Response> needs { sql.Db } {
+    match resolve_cookie_user(req) {
+        .Ok(.Some(u)) => return .Ok(u),
+        .Ok(.None) => {}
+        .Err(r) => return .Err(r),
+    }
+    if req.bearer() is .Some(bearer) {
+        match resolve_bearer_user(bearer) {
+            .Ok(.Some(u)) => return .Ok(u),
+            .Ok(.None) => {}
+            .Err(r) => return .Err(r),
+        }
+    }
+    .Err(err_resp(401u16, "unauthorized", "로그인이 필요해요"))
+}
+
+pub fn resolve_user_mcp(req: http.Request) -> Result<AuthUser, http.Response> needs { sql.Db } {
+    if req.bearer() is .Some(bearer) {
+        match resolve_bearer_user(bearer) {
+            .Ok(.Some(u)) => return .Ok(u),
+            .Ok(.None) => return .Err(err_resp(401u16, "unauthorized", "Invalid or expired bearer token")),
+            .Err(r) => return .Err(r),
+        }
+    }
+    match resolve_cookie_user(req) {
+        .Ok(.Some(u)) => return .Ok(u),
+        .Ok(.None) => {}
+        .Err(r) => return .Err(r),
+    }
+    .Err(err_resp(401u16, "unauthorized", "Authentication required"))
+}
+
+@derive(sql.Row)
+priv struct WsLookupRow {
+    pub id: str,
+    pub locked: bool,
+}
+
+pub fn resolve_ws(req: http.Request, slug: str) -> Result<WsCtx, http.Response> needs { sql.Db } {
+    let user: AuthUser = match resolve_user(req) { .Ok(u) => u, .Err(r) => return .Err(r) }
+    let row_opt: Option<WsLookupRow> = sql.query_opt<WsLookupRow>(
+        "select w.id::text as id, w.locked from workspaces w
+         join workspace_members m on m.workspace_id = w.id and m.user_id = $2::uuid
+         where w.slug = $1",
+        [sql.text(slug), sql.text(user.id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    let .Some(row) = row_opt else {
+        return .Err(err_resp(404u16, "not_found", "not found"))
+    }
+    if row.locked {
+        return .Err(err_resp(403u16, "locked", "잠긴 워크스페이스예요"))
+    }
+    if user.scoped_workspace_id is .Some(sw) {
+        if sw != row.id {
+            return .Err(err_resp(404u16, "not_found", "not found"))
+        }
+    }
+    .Ok(WsCtx {
+        id: row.id,
+        slug: slug.clone(),
+        user_id: user.id,
+        scoped_token: user.scoped_workspace_id.is_some(),
+        token_scope: user.token_scope,
+    })
+}
+
+pub fn ensure_project_access(ws: WsCtx, project_id: str) -> Result<(), http.Response> needs { sql.Db } {
+    if !is_uuid(project_id) {
+        return .Err(err_resp(404u16, "not_found", "not found"))
+    }
+    let ok: bool = db_bool_one(
+        "select can_access_project($1::uuid, $2::uuid, $3::uuid) as v",
+        [sql.text(ws.id), sql.text(project_id), sql.text(ws.user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    if !ok {
+        return .Err(err_resp(404u16, "not_found", "not found"))
+    }
+    .Ok(())
+}
+
+pub fn ensure_task_access(ws: WsCtx, task_id: str) -> Result<(), http.Response> needs { sql.Db } {
+    if !is_uuid(task_id) {
+        return .Err(err_resp(404u16, "not_found", "not found"))
+    }
+    let ok: bool = db_bool_one(
+        "select exists(
+            select 1 from tasks t
+            where t.workspace_id = $1::uuid and t.id = $2::uuid
+              and (t.project_id is null or can_access_project($1::uuid, t.project_id, $3::uuid))
+        ) as v",
+        [sql.text(ws.id), sql.text(task_id), sql.text(ws.user_id)],
+    ) catch { e => return .Err(db_err_resp(e)) }
+    if !ok {
+        return .Err(err_resp(404u16, "not_found", "not found"))
+    }
+    .Ok(())
+}
