@@ -1,6 +1,6 @@
 # Multi-stage Dockerfile for Accord (React 19 Web + Blood v0.0.30 Native Binary)
 # Builder and runtime both use ubuntu:24.04 so glibc versions match identically.
-FROM node:24-slim AS web-builder
+FROM node:25-slim AS web-builder
 ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0
 WORKDIR /src
 COPY package.json pnpm-workspace.yaml pnpm-lock.yaml ./
